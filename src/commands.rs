@@ -1169,6 +1169,13 @@ pub fn run(run: Run, cx: &mut App) -> bool {
                 let allowed = cx.background_executor().spawn(async move { macos::automation(player.bundle(), true) }).await;
                 cx.update(|cx| match allowed {
                     0 => crate::quick_panel::show_query("now playing".into(), cx),
+                    // (No answer in time: nothing to allow in Settings.)
+                    -1712 => crate::shots::note(
+                        format!("Couldn't Ask {}", player.name()),
+                        format!("It didn't answer. If it keeps happening, quit {} and open it again.", player.name()),
+                        None,
+                        cx,
+                    ),
                     _ => crate::shots::note(
                         format!("{} Can't Ask {}", crate::APP_NAME, player.name()),
                         format!("System Settings > Privacy & Security > Automation can allow it, under {}.", crate::APP_NAME),

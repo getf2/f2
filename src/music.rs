@@ -334,6 +334,11 @@ pub fn now() -> Now {
                 continue;
             }
             -600 => continue,
+            // (It didn't say whether F2 may: it's not answering.)
+            -1712 => {
+                failed.get_or_insert(Now::Failed(player));
+                continue;
+            }
             _ => {
                 blocked.get_or_insert(Now::Denied(player));
                 continue;

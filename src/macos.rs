@@ -1437,9 +1437,10 @@ pub fn running_apps() -> Vec<(i32, String, PathBuf)> {
         .collect()
 }
 
-/// Whether F2 may send Apple Events to the app `bundle` (see
-/// `music::Allowed`), macOS asking first if `ask` (it waits: not on the
-/// main thread).
+/// Whether F2 may send Apple Events to the app `bundle` (0 yes, -1743 no,
+/// -1744 macOS would ask, -600 it isn't open, -1712 it didn't say in time:
+/// see `music::Now`), macOS asking first if `ask` (it waits, a few seconds
+/// at most, two minutes if it asks: not on the main thread).
 pub fn automation(bundle: &str, ask: bool) -> i32 {
     let Ok(bundle) = CString::new(bundle) else { return -1 };
     unsafe { nf_automation(bundle.as_ptr(), ask) }

@@ -220,13 +220,20 @@ fn playing(said: &str, cx: &mut App) {
 
 /// What's playing asked for (with its artwork): of `player`, if F2 may ask
 /// it (else nothing's asked); None: whichever's playing, as F2 starts.
+/// (Whether it may waits on the player, as asking it does: not on the main
+/// thread.)
 fn artwork(player: Option<Player>, cx: &mut App) {
-    if player.is_some_and(|p| macos::automation(p.bundle(), false) != 0) {
-        return;
-    }
     cx.spawn(async move |cx| {
-        let now = cx.background_executor().spawn(async { music::now() }).await;
-        let music::Now::Playing(found) = now else { return };
+        let now = cx
+            .background_executor()
+            .spawn(async move {
+                if player.is_some_and(|p| macos::automation(p.bundle(), false) != 0) {
+                    return None;
+                }
+                Some(music::now())
+            })
+            .await;
+        let Some(music::Now::Playing(found)) = now else { return };
         {
             let mut song = SONG.lock().unwrap();
             match song.as_mut() {

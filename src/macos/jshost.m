@@ -64,6 +64,9 @@ static void write_line(int fd, NSString *text) {
     }
 }
 
+// (macOS has it still, but its SDK's sandbox.h, from 27 on, doesn't say so.)
+extern const char kSBXProfilePureComputation[];
+
 // Shut in: macOS's sandbox for pure computation, and then checked, so a
 // script never runs outside it (a file can't be opened, nor a connection
 // made).

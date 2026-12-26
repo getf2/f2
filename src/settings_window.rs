@@ -16,6 +16,7 @@ use crate::style::{Palette, SEMIBOLD, glass, symbol};
 mod dictation;
 mod extensions;
 mod folder_rules;
+mod monitor;
 mod notch;
 mod terminal;
 mod typing;
@@ -38,8 +39,8 @@ pub fn open_quick_open(cx: &mut App) {
 }
 
 /// Settings, at a section: "snippets", "quicklinks", "windows",
-/// "search", "rules", "screenshots", "dictation", "typing", "notch"
-/// (else General).
+/// "search", "rules", "screenshots", "dictation", "typing", "notch",
+/// "monitor" (else General).
 pub fn open_at(section: &str, cx: &mut App) {
     let tab = match section {
         "snippets" => Tab::Snippets,
@@ -54,6 +55,7 @@ pub fn open_at(section: &str, cx: &mut App) {
         "typing" => Tab::Typing,
         "terminal" => Tab::Terminal,
         "notch" => Tab::Notch,
+        "monitor" => Tab::Monitor,
         _ => Tab::General,
     };
     open_on(Some(tab), cx);
@@ -125,6 +127,7 @@ enum Tab {
     Typing,
     Terminal,
     Notch,
+    Monitor,
     Windows,
     Screenshots,
     Rules,
@@ -319,6 +322,7 @@ impl Tab {
             Tab::Typing => ("Typing", "keyboard", crate::typing::COLOR),
             Tab::Terminal => ("Terminal", "terminal.fill", 0x1d1d1f),
             Tab::Notch => ("Notch", "macbook", 0x1d1d1f),
+            Tab::Monitor => ("System Monitor", "waveform.path.ecg", crate::monitor::COLOR),
             Tab::Windows => ("Windows", "macwindow.on.rectangle", crate::commands::WINDOWS),
             Tab::Screenshots => ("Screenshots", "camera.viewfinder", crate::commands::SCREENSHOTS),
             Tab::Rules => ("Folder Rules", "wand.and.stars", folder_rules::COLOR),
@@ -332,10 +336,10 @@ impl Tab {
 
     /// Not finished yet: there with Settings' beta features on.
     fn beta(self) -> bool {
-        matches!(self, Tab::Typing | Tab::Terminal)
+        matches!(self, Tab::Typing | Tab::Terminal | Tab::Monitor)
     }
 
-    const ALL: [Tab; 18] = [
+    const ALL: [Tab; 19] = [
         Tab::General,
         Tab::QuickOpen,
         Tab::Keyboard,
@@ -346,6 +350,7 @@ impl Tab {
         Tab::Typing,
         Tab::Terminal,
         Tab::Notch,
+        Tab::Monitor,
         Tab::Windows,
         Tab::Screenshots,
         Tab::Rules,
@@ -1910,6 +1915,7 @@ impl Render for SettingsWindow {
             Tab::Typing => self.render_typing(&settings, window, cx),
             Tab::Terminal => self.render_terminal(&settings, window, cx),
             Tab::Notch => self.render_notch(&settings, window),
+            Tab::Monitor => self.render_monitor(&settings, window),
             Tab::Quicklinks => self.render_quicklinks(&settings, window, cx),
             Tab::Permissions => div()
                 .child(div().mt_1().mb_3().text_size(px(12.)).text_color(palette.secondary).child(
@@ -2002,7 +2008,7 @@ impl Render for SettingsWindow {
                         .pl(px(24.))
                         .text_size(px(11.))
                         .text_color(palette.secondary)
-                        .child("What isn't finished yet, to try: Typing (Icelandic, Korean and English on ABC, without switching), and a terminal that comes down from the notch. Each has its own place in Settings, marked Beta. They may change, or go."),
+                        .child("What isn't finished yet, to try: Typing (Icelandic, Korean and English on ABC, without switching), a terminal that comes down from the notch, and how your Mac's doing in the menu bar. Each has its own place in Settings, marked Beta. They may change, or go."),
                 )
                 .into_any_element(),
         };

@@ -47,6 +47,7 @@ mod log;
 mod macos;
 mod maps;
 mod menus;
+mod monitor;
 mod music;
 mod natural;
 mod net;
@@ -252,6 +253,7 @@ fn main() {
         typing::init(cx);
         notch::init(cx);
         terminal::init(cx);
+        monitor::init(cx);
     // (F2_SETTINGS=terminal: Settings open at launch, at that section, for
     // trying it in a test copy.)
     if let Ok(section) = std::env::var("F2_SETTINGS") {

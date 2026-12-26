@@ -361,11 +361,13 @@ pub struct Settings {
     pub shots: Shots,
     pub dictation: Dictation,
     /// What isn't finished yet is there to try (Settings › Advanced): now
-    /// Typing (Icelandic and Korean).
+    /// Typing (Icelandic and Korean), the notch's terminal, and the monitor
+    /// in the menu bar.
     pub beta: bool,
     pub typing: Typing,
     pub quick_terminal: QuickTerminal,
     pub notch: Notch,
+    pub monitor: Monitor,
     /// Extensions in Quick Open (src/extensions.rs, EXTENSIONS.md): on
     /// unless set false, here, by hand. See `extensions_on`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -645,6 +647,37 @@ impl Default for Notch {
     }
 }
 
+/// How the Mac's doing, in the menu bar (src/monitor.rs; in beta: with
+/// `beta` too): on, what's shown there and how, whether memory's is how
+/// much is used (else its pressure), and how often it looks (seconds).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Monitor {
+    pub on: bool,
+    pub processor: bool,
+    pub memory: bool,
+    pub graphics: bool,
+    pub network: bool,
+    pub style: MonitorStyle,
+    pub memory_used: bool,
+    pub every: u32,
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        Monitor { on: false, processor: true, memory: true, graphics: false, network: false, style: MonitorStyle::Both, memory_used: false, every: 2 }
+    }
+}
+
+/// How the monitor shows what it does in the menu bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum MonitorStyle {
+    Graphs,
+    Numbers,
+    #[default]
+    Both,
+}
+
 /// How dictation's shortcut is used.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum DictationMode {
@@ -722,6 +755,7 @@ impl Default for Settings {
             typing: Typing::default(),
             quick_terminal: QuickTerminal::default(),
             notch: Notch::default(),
+            monitor: Monitor::default(),
             extensions: None,
             extension_preferences: Default::default(),
             disabled_extensions: Vec::new(),
@@ -906,6 +940,8 @@ mod tests {
     fn beta_off_at_first() {
         let read = |json: &str| serde_json::from_str::<Settings>(json).unwrap();
         assert!(!read("{}").beta);
+        let monitor = read(r#"{"beta": true, "monitor": {"network": true}}"#).monitor;
+        assert!(!monitor.on && monitor.processor && monitor.memory && monitor.network && !monitor.graphics, "off till it's turned on");
         let mine = read(r#"{"beta": true, "typing": {"on": true}}"#);
         assert!(mine.beta && mine.typing.icelandic && !mine.typing.korean, "Icelandic as it was, Korean when it's asked for");
     }

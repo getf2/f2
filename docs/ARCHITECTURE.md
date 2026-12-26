@@ -131,6 +131,12 @@ Behind Settings › Advanced › "Turn on beta features" till they're done.
   (`assets/terminal/`, made by `scripts/terminal-themes.sh`), `import.rs`
   other terminals' looks; `src/settings_window/terminal.rs` its settings;
   `src/macos/terminal.m` other terminals' settings and the Mac's fonts.
+- `src/monitor.rs` how the Mac's doing, in the menu bar: one thread that
+  looks (with `src/busy.rs`'s measuring, Quick Open's "what's slowing my
+  mac" too), at the apps only while its menu's open, and not at all
+  while the screen's asleep; `src/macos/monitor.m` its menu bar item and its menu,
+  drawn in one view that's only there while it's open;
+  `src/settings_window/monitor.rs` its settings.
 
 ## The app
 

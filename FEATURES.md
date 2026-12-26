@@ -343,6 +343,17 @@ more detail.
 - Built on alacritty_terminal (Zed's terminal's, too), drawn by F2 itself: no Ghostty needed, nothing more to install.
 -->
 
+<!-- The system monitor is in builds but in beta: there only with Settings › Advanced › "Turn on beta features", till it's out. Then take this comment away (and Tab::beta's Monitor, and settings' beta gate in monitor.rs).
+
+## System monitor
+- **How your Mac's doing, in the menu bar** (Settings › System Monitor, off at first), like iStat Menus: the processor and the memory's pressure, each a small graph and a number; graphics and the network (up and down) too, if you like. Graphs, numbers or both.
+- **Memory's pressure, not only how much is used**: macOS fills most of the memory even when there's plenty, so pressure is what says whether there's enough. It turns orange when memory's tight, and red when it's nearly out. Or show how much is used.
+- **Click it** for the last few minutes of each, every core, what the memory's used for and how much is swapped to disk, graphics, the network, and the startup disk's free space.
+- **The apps using the most**, of the processor or of memory (click either), with what each has working for it counted as its own: point at one for an × to quit it. They keep their places while you point at them.
+- “System monitor” in Quick Open opens it. Activity Monitor is a click away in its menu.
+- **Light**: a look every 2 seconds (or 1, or 5), by one low-priority thread, and none while the screen's asleep. Apps are only looked at while the menu's open.
+-->
+
 ## The notch
 - **What's going on, in the notch**, like Alcove (Settings › Notch, off at first): the black of the notch grows out to the sides to show a timer counting down, the stopwatch, a screen recording, dictation listening, or what Music or Spotify is playing (its artwork, once F2 may ask the app, and bars that move while it plays).
 - **Notes come down from it** instead of the corner: a timer done, text copied, a permission missing. Click one to open what it links to.

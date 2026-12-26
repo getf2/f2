@@ -35,6 +35,7 @@ fn main() {
         "src/macos/notch.m",
         "src/macos/typing.m",
         "src/macos/terminal.m",
+        "src/macos/monitor.m",
     ];
     for source in sources {
         println!("cargo:rerun-if-changed={source}");

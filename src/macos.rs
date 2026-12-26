@@ -1655,6 +1655,13 @@ unsafe extern "C" {
     fn nf_notch_live(json: *const c_char);
     fn nf_notch_note(title: *const c_char, detail: *const c_char, color: i64, symbol: *const c_char, tile: u32, link: *const c_char) -> bool;
     fn nf_notch_music(heard: Option<extern "C" fn(*const c_char)>);
+    // (monitor.m's.)
+    fn nf_monitor_setup(look: *const MonitorLook, told: extern "C" fn(i32, i64));
+    fn nf_monitor_sample(sample: *const MonitorSample);
+    fn nf_monitor_disk(free: f64, size: f64);
+    fn nf_monitor_apps(apps: *const RawMonitorApp, count: usize);
+    fn nf_monitor_open();
+    fn nf_graphics_use() -> f64;
     // (speech.swift's.)
     fn nf_speech_available() -> bool;
     fn nf_speech_locales() -> *mut c_char;
@@ -1857,6 +1864,95 @@ pub fn notch_note(title: &str, detail: &str, color: Option<u32>, (symbol, tile):
 /// state, title, artist, album). None: no more.
 pub fn notch_music(heard: Option<extern "C" fn(*const c_char)>) {
     unsafe { nf_notch_music(heard) }
+}
+
+/// The cores a sample has room for.
+pub const MONITOR_CORES: usize = 64;
+
+/// How the Mac's doing (`nf_monitor_sample` in monitor.m): shares are 0 to
+/// 1, sizes bytes, rates bytes a second.
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct MonitorSample {
+    pub user: f64,
+    pub system: f64,
+    pub core_count: i32,
+    pub cores: [f32; MONITOR_CORES],
+    pub memory_apps: f64,
+    pub memory_wired: f64,
+    pub memory_compressed: f64,
+    pub memory_total: f64,
+    pub swap: f64,
+    /// How little memory macOS says it has left to give, and what it makes
+    /// of it (0 fine, 1 tight, 2 critical).
+    pub pressure: f64,
+    pub pressure_level: i32,
+    /// Less than nothing: this Mac doesn't say.
+    pub graphics: f64,
+    pub down: f64,
+    pub up: f64,
+}
+
+/// What the monitor shows in the menu bar (`nf_monitor_look` in monitor.m).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct MonitorLook {
+    pub processor: bool,
+    pub memory: bool,
+    pub graphics: bool,
+    pub network: bool,
+    pub graphs: bool,
+    pub numbers: bool,
+    /// Memory's is how much is used, not its pressure.
+    pub used: bool,
+}
+
+/// `nf_monitor_app` in monitor.m.
+#[repr(C)]
+struct RawMonitorApp {
+    name: *const c_char,
+    path: *const c_char,
+    pid: i32,
+    cpu: f64,
+    memory: f64,
+}
+
+/// The monitor in the menu bar (monitor.m), as `look` says (None: gone);
+/// `told` hears what's done in it (see `monitor::told`). On the main
+/// thread.
+pub fn monitor_setup(look: Option<MonitorLook>, told: extern "C" fn(i32, i64)) {
+    unsafe { nf_monitor_setup(look.as_ref().map_or(std::ptr::null(), |l| l), told) }
+}
+
+/// How the Mac's doing now, to the monitor. (From any thread, as the next
+/// two.)
+pub fn monitor_sample(sample: &MonitorSample) {
+    unsafe { nf_monitor_sample(sample) }
+}
+
+/// The startup disk's free space and its size, in bytes, to the monitor.
+pub fn monitor_disk(free: u64, size: u64) {
+    unsafe { nf_monitor_disk(free as f64, size as f64) }
+}
+
+/// The apps using the most, to the monitor.
+pub fn monitor_apps(apps: &[crate::busy::Use]) {
+    let strings: Vec<(CString, CString)> =
+        apps.iter().map(|a| (CString::new(a.name.as_str()).unwrap_or_default(), CString::new(a.path.as_os_str().as_encoded_bytes()).unwrap_or_default())).collect();
+    let raw: Vec<RawMonitorApp> =
+        apps.iter().zip(&strings).map(|(a, (name, path))| RawMonitorApp { name: name.as_ptr(), path: path.as_ptr(), pid: a.pid, cpu: a.cpu, memory: a.memory as f64 }).collect();
+    unsafe { nf_monitor_apps(raw.as_ptr(), raw.len()) }
+}
+
+/// Open the monitor's menu, as a click on it does.
+pub fn monitor_open() {
+    unsafe { nf_monitor_open() }
+}
+
+/// How busy the graphics are (0 to 1), if this Mac says.
+pub fn graphics_use() -> Option<f64> {
+    let used = unsafe { nf_graphics_use() };
+    (used >= 0.).then_some(used)
 }
 
 /// Whether Apple's speech recognition runs here (macOS 26).

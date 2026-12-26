@@ -76,9 +76,12 @@ unsafe extern "C" {
     fn responsibility_get_pid_responsible_for_pid(pid: libc::pid_t) -> libc::pid_t;
 }
 
-/// Each process's processor time so far (mach ticks) and memory, of those
-/// that are the user's (others' can't be looked at, nor quit).
-fn processes() -> HashMap<i32, (u64, u64)> {
+/// Each process's processor time so far (mach ticks) and memory.
+pub type Processes = HashMap<i32, (u64, u64)>;
+
+/// The processes there are, of those that are the user's (others' can't
+/// be looked at, nor quit).
+pub fn processes() -> Processes {
     let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if n <= 0 {
         return HashMap::new();
@@ -96,46 +99,95 @@ fn processes() -> HashMap<i32, (u64, u64)> {
         .collect()
 }
 
-/// The whole processor's ticks: busy, and all.
-fn load() -> (u64, u64) {
-    let mut info: libc::host_cpu_load_info = unsafe { std::mem::zeroed() };
-    let mut count = (size_of::<libc::host_cpu_load_info>() / size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+/// This Mac's host port, asked for once: each asking's another reference
+/// to it, and the monitor (src/monitor.rs) asks all day.
+fn host() -> libc::mach_port_t {
+    static HOST: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
     #[allow(deprecated)]
-    let host = unsafe { libc::mach_host_self() };
-    let got = unsafe { libc::host_statistics64(host, libc::HOST_CPU_LOAD_INFO, (&raw mut info).cast(), &mut count) };
-    if got != 0 {
-        return (0, 0);
-    }
-    let [user, system, idle, nice] = info.cpu_ticks.map(u64::from);
-    (user + system + nice, user + system + idle + nice)
+    *HOST.get_or_init(|| unsafe { libc::mach_host_self() })
 }
 
-/// Memory used (as Activity Monitor counts it: apps', wired, compressed)
-/// and all there is, in bytes.
-fn memory() -> (u64, u64) {
-    let mut total: u64 = 0;
-    let mut size = size_of::<u64>();
-    unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut total).cast(), &mut size, std::ptr::null_mut(), 0) };
+/// A core's ticks since the Mac started: apps', the system's, idle, and
+/// low-priority apps' (they go round past u32's end).
+pub type Ticks = [u32; 4];
+
+/// Each core's ticks.
+pub fn cores() -> Vec<Ticks> {
+    let (mut cores, mut info, mut count) = (0, std::ptr::null_mut(), 0);
+    let got = unsafe { libc::host_processor_info(host(), libc::PROCESSOR_CPU_LOAD_INFO, &mut cores, &mut info, &mut count) };
+    if got != 0 || info.is_null() {
+        return Vec::new();
+    }
+    let ticks = unsafe { std::slice::from_raw_parts(info.cast::<u32>(), count as usize) }.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+    #[allow(deprecated)]
+    unsafe {
+        libc::vm_deallocate(libc::mach_task_self(), info as usize, count as usize * size_of::<libc::integer_t>())
+    };
+    ticks
+}
+
+/// What each core did between two looks: apps' share of its time, and the
+/// system's (0 to 1).
+pub fn shares(before: &[Ticks], after: &[Ticks]) -> Vec<(f64, f64)> {
+    before
+        .iter()
+        .zip(after)
+        .map(|(b, a)| {
+            let [user, system, idle, nice] = [0, 1, 2, 3].map(|i| f64::from(a[i].wrapping_sub(b[i])));
+            let all = user + system + idle + nice;
+            if all > 0. { ((user + nice) / all, system / all) } else { (0., 0.) }
+        })
+        .collect()
+}
+
+/// All the cores together: apps' share, and the system's.
+pub fn whole(shares: &[(f64, f64)]) -> (f64, f64) {
+    let n = shares.len().max(1) as f64;
+    (shares.iter().map(|s| s.0).sum::<f64>() / n, shares.iter().map(|s| s.1).sum::<f64>() / n)
+}
+
+/// The memory, as Activity Monitor counts it, in bytes: apps', what can't
+/// be moved (wired), compressed, and all there is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Memory {
+    pub apps: u64,
+    pub wired: u64,
+    pub compressed: u64,
+    pub total: u64,
+}
+
+impl Memory {
+    pub fn used(&self) -> u64 {
+        (self.apps + self.wired + self.compressed).min(self.total)
+    }
+}
+
+/// One of the system's numbers, by name ("hw.memsize"), as it keeps it.
+pub fn sysctl<T: Copy>(name: &std::ffi::CStr) -> Option<T> {
+    let mut value = std::mem::MaybeUninit::<T>::zeroed();
+    let mut size = size_of::<T>();
+    let got = unsafe { libc::sysctlbyname(name.as_ptr(), value.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+    // (Whole: T's any bytes at all, a number or a struct of them.)
+    (got == 0 && size == size_of::<T>()).then(|| unsafe { value.assume_init() })
+}
+
+pub fn memory() -> Memory {
+    let total = sysctl::<u64>(c"hw.memsize").unwrap_or(0);
     let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
     let mut count = (size_of::<libc::vm_statistics64>() / size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
-    #[allow(deprecated)]
-    let host = unsafe { libc::mach_host_self() };
-    if unsafe { libc::host_statistics64(host, libc::HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) } != 0 {
-        return (0, total);
+    if unsafe { libc::host_statistics64(host(), libc::HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) } != 0 {
+        return Memory { total, ..Default::default() };
     }
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-    let pages = u64::from(vm.internal_page_count.saturating_sub(vm.purgeable_count)) + u64::from(vm.wire_count) + u64::from(vm.compressor_page_count);
-    ((pages * page).min(total), total)
+    let bytes = |pages: u32| u64::from(pages) * page;
+    Memory { apps: bytes(vm.internal_page_count.saturating_sub(vm.purgeable_count)), wired: bytes(vm.wire_count), compressed: bytes(vm.compressor_page_count), total }
 }
 
 /// The memory's pressure, as macOS sees it (0 fine, 1 tight, 2 critical).
-fn pressure() -> u8 {
-    let mut level: i32 = 0;
-    let mut size = size_of::<i32>();
-    unsafe { libc::sysctlbyname(c"kern.memorystatus_vm_pressure_level".as_ptr(), (&raw mut level).cast(), &mut size, std::ptr::null_mut(), 0) };
-    match level {
-        4 => 2,
-        2 => 1,
+pub fn pressure() -> u8 {
+    match sysctl::<i32>(c"kern.memorystatus_vm_pressure_level") {
+        Some(4) => 2,
+        Some(2) => 1,
         _ => 0,
     }
 }
@@ -148,22 +200,26 @@ fn timebase() -> (f64, f64) {
     (f64::from(base.numer), f64::from(base.denom.max(1)))
 }
 
-/// Measure it. (Takes a little over half a second: not on the main thread.)
-pub fn measure() -> Busy {
-    let apps: HashMap<i32, (String, PathBuf)> = crate::macos::running_apps().into_iter().map(|(pid, name, path)| (pid, (name, path))).collect();
-    let me = std::process::id() as i32;
-    let (before, load_before, started) = (processes(), load(), Instant::now());
-    std::thread::sleep(Duration::from_millis(600));
-    let (after, load_after, elapsed) = (processes(), load(), started.elapsed().as_nanos() as f64);
+/// The apps running (but F2), by process: each one's name, and where it is.
+pub type Running = HashMap<i32, (String, PathBuf)>;
+
+pub fn running() -> Running {
+    crate::macos::running_apps().into_iter().map(|(pid, name, path)| (pid, (name, path))).collect()
+}
+
+/// What each of `apps` used between two looks, `elapsed` apart, with what
+/// it has working for it; busiest first.
+pub fn uses(apps: &Running, before: &Processes, after: &Processes, elapsed: Duration) -> Vec<Use> {
     let (numer, denom) = timebase();
     let ns = |ticks: u64| ticks as f64 * numer / denom;
+    let elapsed = (elapsed.as_nanos() as f64).max(1.);
     let mut shares: HashMap<i32, (f64, u64)> = HashMap::new();
-    for (pid, (ticks, footprint)) in &after {
+    for (pid, (ticks, footprint)) in after {
         let owner = match unsafe { responsibility_get_pid_responsible_for_pid(*pid) } {
             owner if owner > 0 => owner,
             _ => *pid,
         };
-        if owner == me || !apps.contains_key(&owner) {
+        if !apps.contains_key(&owner) {
             continue;
         }
         // (One that's just started: its memory, not yet its time.)
@@ -172,20 +228,26 @@ pub fn measure() -> Busy {
         share.0 += ns(ran) / elapsed * 100.;
         share.1 += footprint;
     }
-    let mut apps: Vec<Use> = shares
+    let mut uses: Vec<Use> = shares
         .into_iter()
         .filter_map(|(pid, (cpu, memory))| {
             let (name, path) = apps.get(&pid)?.clone();
             Some(Use { name, path, pid, cpu, memory })
         })
         .collect();
-    apps.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
-    let cpu = match (load_after.0.saturating_sub(load_before.0), load_after.1.saturating_sub(load_before.1)) {
-        (_, 0) => 0.,
-        (busy, all) => busy as f64 / all as f64 * 100.,
-    };
-    let (used, total) = memory();
-    Busy { cpu, used, total, pressure: pressure(), apps }
+    uses.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
+    uses
+}
+
+/// Measure it. (Takes a little over half a second: not on the main thread.)
+pub fn measure() -> Busy {
+    let apps = running();
+    let (before, cores_before, started) = (processes(), cores(), Instant::now());
+    std::thread::sleep(Duration::from_millis(600));
+    let (after, cores_after, elapsed) = (processes(), cores(), started.elapsed());
+    let (user, system) = whole(&shares(&cores_before, &cores_after));
+    let memory = memory();
+    Busy { cpu: (user + system) * 100., used: memory.used(), total: memory.total, pressure: pressure(), apps: uses(&apps, &before, &after, elapsed) }
 }
 
 /// Those to show: the busiest (using the processor at all), then those
@@ -221,7 +283,7 @@ pub fn verdict(busy: &Busy) -> (&'static str, &'static str, u8) {
 
 #[cfg(test)]
 mod tests {
-    use super::{asked, measure};
+    use super::{asked, cores, measure, shares, whole};
 
     #[test]
     fn asking() {
@@ -237,5 +299,18 @@ mod tests {
         let busy = measure();
         assert!(busy.total > 0 && busy.used > 0 && busy.used <= busy.total);
         assert!((0. ..=100.).contains(&busy.cpu));
+    }
+
+    #[test]
+    fn each_core() {
+        assert_eq!(cores().len(), std::thread::available_parallelism().unwrap().get());
+        // A quarter apps', a quarter the system's; one idle; and one whose
+        // count went round past its end.
+        let before = [[100, 100, 100, 100], [0, 0, 5, 0], [u32::MAX - 9, 0, 0, 0]];
+        let after = [[120, 125, 150, 105], [0, 0, 55, 0], [40, 0, 50, 0]];
+        let each = shares(&before, &after);
+        assert_eq!(each, [(0.25, 0.25), (0., 0.), (0.5, 0.)]);
+        assert_eq!(whole(&each), (0.25, 0.25 / 3.));
+        assert_eq!(shares(&before, &before)[0], (0., 0.), "no time gone by");
     }
 }

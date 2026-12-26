@@ -122,6 +122,8 @@ pub enum Run {
     SleepTimer { then: crate::timers::Then, secs: u64 },
     /// A break, every so often (seconds), till it's stopped.
     Breaks { every: u64, label: String },
+    /// The menu bar's monitor, opened (off: its settings).
+    Monitor,
     /// The stopwatch started, paused, resumed or stopped.
     Stopwatch(crate::timers::Watch),
     /// Reminders asked for (macOS asks), to list what's due.
@@ -477,6 +479,10 @@ fn catalog() -> Vec<(&'static str, Command)> {
     all.push(("track package parcel tracking delivery shipment order ups fedex usps dhl", ask("ask:track", "Track Package", "Paste its tracking number", "shippingbox.fill", PACKAGE, "track ")));
     all.push(("call phone message text facetime email contact person mom", ask("ask:call", "Call Someone", "Or message, FaceTime, email", "phone.fill", PHONE, "call ")));
     all.push(("slow slowing busy cpu memory ram usage activity task manager processes fan hot apps|what's slowing my mac|why is my mac slow|task manager", ask("ask:busy", "What's Slowing My Mac", "The apps using the most, to quit", "gauge.with.dots.needle.67percent", SYSTEM, "what's slowing my mac")));
+    if crate::monitor::available() {
+        let words = "system monitor menu bar istat stats cpu processor memory ram pressure gpu graphics network usage graph activity|istat menus|memory pressure";
+        all.push((words, command("monitor".into(), "System Monitor".into(), "How your Mac's doing, from the menu bar", "Command", Icon::Tile("waveform.path.ecg", crate::monitor::COLOR), Run::Monitor)));
+    }
     all.push(("internet down online offline connection wifi wi-fi network check working router|is the internet down|am i online", ask("ask:online", "Is the Internet Down?", "Checks Wi-Fi, the router and the internet", "wifi.exclamationmark", NETWORK, "is the internet down")));
     all.push(("now playing song track music spotify current what's playing listening|now playing|what's playing", ask("ask:now-playing", "Now Playing", "In Music or Spotify", "music.note", MUSIC, "now playing")));
     all.push(("play music song songs artist album playlist spotify library listen", ask("ask:play", "Play a Song or Artist", "From your library: “play taylor swift”", "play.circle.fill", MUSIC, "play ")));
@@ -1133,6 +1139,7 @@ pub fn run(run: Run, cx: &mut App) -> bool {
         }
         Run::SleepTimer { then, secs } => crate::timers::start_sleep(then, secs, cx),
         Run::Breaks { every, label } => crate::timers::start_breaks(every, label, cx),
+        Run::Monitor => crate::monitor::open(cx),
         Run::Stopwatch(what) => crate::timers::stopwatch_do(what, cx),
         Run::RemindersAccess => later(
             Box::new(|| {

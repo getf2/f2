@@ -25,7 +25,8 @@ Changes from upstream:
   (`LONG_REPLAY`) is saved as soon as the live index has applied all of
   it. Upstream saves only after 50,000 changes or 12 hours in one run, so
   an app quit and started often (Finder2's dev builds) replayed the same
-  growing history at every start (10 s by evening).
+  growing history at every start (10 s by evening). Only the start's
+  replay: not those of events dropped later on.
 - `Engine::rebuild` and `Status::rebuilding` (`src/engine.rs`,
   `rebuild_all`): the owner crawls the whole disk afresh, as on the first
   run, and swaps that in, searches answering from the old index meanwhile
@@ -44,8 +45,24 @@ Changes from upstream:
   (a whole new index.bin) after 50,000 changes only if 20 minutes have
   passed since the last save (`COMPACT_GAP`), or at once past 400,000
   (`COMPACT_PENDING_MAX`): on a developer's Mac 50,000 came every 2 to 4
-  minutes, each fold 2 s of CPU and ~280 MB written. And its thread runs at
-  utility QoS (`utility_qos`).
+  minutes, each fold 2 s of CPU and ~280 MB written. Only what's added
+  counts (`fold_due`): what's gone from the base is folded in for itself
+  once it's an eighth of it (`COMPACT_DEAD_SHARE`), after 20 minutes too.
+  And its thread runs at utility QoS (`utility_qos`).
+- `apply_loop` (`src/engine.rs`): when a replay of dropped events has
+  events dropped too, the next waits twice as long for quiet
+  (`replay_quiet`), and every folder is checked for changes after five
+  such replays (`REPLAYS_MAX`), not three: that's a minute of CPU with
+  8 million entries.
+- `apply_loop` too: `Live::event_id` (what the index is as of, and where
+  the next start replays from) stays put while a replay's under way, whose
+  events come in no order; only the stream that's on now says it's done;
+  and checking every folder (`relist_changed`) moves it on only with no
+  events on their way still. Upstream raised it with the first that came,
+  so a save meanwhile lost what the replay had yet to bring.
+- `try_upgrade` (`src/engine.rs`): a follower that takes over applies what
+  the last owner's index lacked before it saves, not after; and once it
+  follows a newer save, it no longer replays from a gap before that.
 
 - `Git::changed` (`src/git.rs`): a change in a repo gets its status read
   only if it was asked for (`Git::load`, recorded in `Repo::asked`), not

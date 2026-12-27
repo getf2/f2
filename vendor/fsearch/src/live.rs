@@ -532,12 +532,12 @@ pub fn lstat(path: &[u8]) -> Option<OEnt> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An index of `root` with real paths: the folders above it as one-entry
     /// listings, then a scan of it.
-    fn base_for(root: &[u8]) -> Index {
+    pub(crate) fn base_for(root: &[u8]) -> Index {
         let comps: Vec<&[u8]> = root.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
         let k = comps.len() as u32;
         let above = |(i, c): (usize, &&[u8])| {

@@ -28,6 +28,12 @@ const COMPACT_EVERY: Duration = Duration::from_secs(12 * 3600);
 // ~280 MB written each time, every 2–4 minutes on one).
 const COMPACT_GAP: Duration = Duration::from_secs(20 * 60);
 const COMPACT_PENDING_MAX: usize = 400_000;
+// (Finder2) What's gone from the base costs a bit an entry, where what's
+// added costs memory and a look in every search: it's only folded in for
+// itself once it's this share of the base, and never before COMPACT_GAP.
+// (Counted with what's added, a big delete, nearly 4 million files, folded the
+// index six times in 90 seconds; and a changed file, gone and added, twice.)
+const COMPACT_DEAD_SHARE: usize = 8;
 const SCAN_THREADS: usize = 8;
 const CONTENT_QUIET: Duration = Duration::from_secs(2);
 const CONTENT_MAX_WAIT: Duration = Duration::from_secs(300);
@@ -38,6 +44,15 @@ const SYNC_MARGIN: u32 = 120;
 /// How long FSEvents must go without dropping events before the gap is
 /// replayed: restarting mid-burst only drops more.
 const REPLAY_QUIET: Duration = Duration::from_secs(2);
+/// (Finder2) Twice as long after each replay that dropped events too, up to
+/// this: what has macOS drop them (a big build, a big delete: it does for
+/// anyone listening, however quick) is still going.
+const REPLAY_QUIET_MAX: Duration = Duration::from_secs(30);
+/// (Finder2) Replays in a row that dropped events before every folder on
+/// the disk is checked instead (10-30 s on 12 threads, a minute of CPU,
+/// with 8 million entries). What isn't dropped is applied as it comes
+/// meanwhile.
+const REPLAYS_MAX: u32 = 5;
 /// A replay that took longer than this is saved once it's applied (see
 /// `apply_loop`).
 const LONG_REPLAY: Duration = Duration::from_secs(2);
@@ -669,17 +684,19 @@ impl Shared {
     }
 
     /// A follower picks up what the owner wrote: a newer name-index save
-    /// (replaying FSEvents from it) and content segment changes.
-    fn follow(&self) {
+    /// (replaying FSEvents from it: true) and content segment changes.
+    fn follow(&self) -> bool {
         let path = self.dir.join("index.bin");
         let saved = Index::saved_event_id(&path).unwrap_or(0);
         let ours = self.live.read().unwrap().as_ref().map_or(0, |l| l.base.event_id);
+        let mut newer = false;
         if saved > ours
             && let Some(base) = Index::load(&path)
         {
             log(format!("following the owner's save: {} entries, replaying since {}", base.n, base.event_id));
             self.watch(base.event_id);
             *self.live.write().unwrap() = Some(Live::new(base));
+            newer = true;
         }
         let cdir = self.dir.join("content");
         let changed = std::fs::metadata(&cdir).and_then(|m| m.modified()).ok();
@@ -688,6 +705,7 @@ impl Shared {
             *seen = changed;
             *self.content.write().unwrap() = Content::open_shared(cdir);
         }
+        newer
     }
 }
 
@@ -1055,7 +1073,7 @@ fn rebuild_all(shared: &Shared) {
     shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&b"/"[..], true)]));
 }
 
-fn compact(shared: &Shared) {
+fn compact(shared: &Shared, why: &str) {
     let t = Instant::now();
     let (ls, eid, synced) = {
         let g = shared.live.read().unwrap();
@@ -1074,16 +1092,18 @@ fn compact(shared: &Shared) {
     let n = idx.n;
     *shared.live.write().unwrap() = Some(Live::new(idx));
     release_memory();
-    log(format!("compacted to {n} entries in {:.2?}", t.elapsed()));
+    log(format!("compacted to {n} entries in {:.2?} ({why})", t.elapsed()));
 }
 
 /// FSEvents lost track of / (dropped events, or no history back to our
 /// save): relist every folder modified since we were last in sync, plus the
 /// folders of indexed text files edited since (an edit in place doesn't
 /// touch its folder). Seconds, instead of recrawling the whole disk.
-fn relist_changed(shared: &Shared, why: &str, flags: u32) {
+/// (Finder2) Of all else edited in place, nothing's found: with events on
+/// their way still (not `settled`), the index isn't as of now for it.
+fn relist_changed(shared: &Shared, why: &str, flags: u32, settled: bool) {
     let t = Instant::now();
-    let started = crate::query::now_secs();
+    let (started, as_of) = (crate::query::now_secs(), fsevents::current_id());
     // synced_at 0 (unknown) relists everything: a full crawl, done in place.
     let (from, mut dirs) = {
         let g = shared.live.read().unwrap();
@@ -1105,6 +1125,9 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32) {
         let mut g = shared.live.write().unwrap();
         let live = g.as_mut().unwrap();
         live.synced_at = started;
+        if settled {
+            live.event_id = live.event_id.max(as_of);
+        }
         std::mem::take(&mut live.trees)
     };
     let n = dirs.len();
@@ -1181,6 +1204,31 @@ impl Pace {
     }
 }
 
+/// How long to go without drops before replaying, `replays` in a row having
+/// dropped events already.
+fn replay_quiet(replays: u32) -> Duration {
+    REPLAY_QUIET.saturating_mul(2u32.saturating_pow(replays)).min(REPLAY_QUIET_MAX)
+}
+
+/// Whether to fold the overlay into the base now, and why: `over` entries
+/// added and `dead` gone since the last fold, `since` ago, of a base of `n`;
+/// `stale`: something's been applied since.
+fn fold_due(over: usize, dead: usize, n: usize, stale: bool, since: Duration) -> Option<&'static str> {
+    if over > COMPACT_PENDING_MAX {
+        return Some("a great many changes");
+    }
+    if since <= COMPACT_GAP {
+        return None;
+    }
+    if over > COMPACT_PENDING {
+        Some("many changes")
+    } else if dead > (n / COMPACT_DEAD_SHARE).max(COMPACT_PENDING) {
+        Some("much of it gone")
+    } else {
+        (stale && since > COMPACT_EVERY).then_some("twice a day")
+    }
+}
+
 /// macOS's utility QoS for this thread: upkeep, run on efficiency cores
 /// when it can (applying changes, folding them in), not as if the user
 /// waited on it.
@@ -1201,16 +1249,23 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
     let ours = real.as_os_str().as_bytes();
     // Events fseventsd dropped before we read them: (replay from, last drop).
     let mut gap: Option<(u64, Instant)> = None;
-    // Replays in a row that dropped again; the third falls back to a relist.
+    // Replays in a row that dropped again; after `REPLAYS_MAX`, a relist.
     let mut replays = 0;
     let mut pace = Pace::default();
-    // A long replay (what changed since the index was saved, or since
-    // fseventsd dropped events) is saved as soon as it's all applied: else
-    // every start replays it again, longer each time, until 50,000 changes
-    // or 12 hours have passed in one run. (Saved before then, mid-replay,
-    // the index is still as of where the replay began.)
-    let mut replay_started = shared.replaying.load(Ordering::Relaxed).then(Instant::now);
+    // A long replay at the start (what changed since the index was saved) is
+    // saved as soon as it's all applied: else every start replays it again,
+    // longer each time, until 50,000 changes or 12 hours have passed in one
+    // run. Not a replay of what's dropped later on: that's seconds' worth,
+    // and saved with the rest.
+    let mut starting = shared.replaying.load(Ordering::Relaxed);
+    let mut replay_started = starting.then(Instant::now);
     let mut save_when_applied: Option<u64> = None;
+    // The newest event that's come. (Finder2) A replay's don't come in
+    // order, nor before what's new meanwhile: it's only once a replay's done
+    // that all before this one have come too, and the index can be said to
+    // be as of it. (Said and saved sooner, what the replay had yet to bring
+    // was lost for good if F2 quit before the next save.)
+    let mut newest = 0;
     loop {
         let wait = if gap.is_some() { Duration::from_millis(250) } else { Duration::from_secs(60) };
         let wait = pace.wait(Instant::now()).map_or(wait, |w| w.min(wait));
@@ -1227,7 +1282,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         // rather than at its next periodic check.
         let owner_wrote = events.iter().any(|e| under(&e.path, ours));
         let (mut rebuild, mut root_flags, had_events) = (false, 0, !events.is_empty());
-        let (mut dirs, mut max_id): (HashMap<Vec<u8>, (bool, u64)>, u64) = (HashMap::new(), 0);
+        let mut dirs: HashMap<Vec<u8>, (bool, u64)> = HashMap::new();
         if had_events {
             let mut last_good = shared.live.read().unwrap().as_ref().map_or(0, |l| l.event_id);
             let current = shared.streams.load(Ordering::Relaxed);
@@ -1247,18 +1302,26 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                     }
                     root_flags |= e.flags;
                 }
-                max_id = max_id.max(e.id);
-                if gap.is_none() {
-                    last_good = last_good.max(e.id);
+                // (What's left of a replaced stream's is applied, and that's
+                // all: the one that replaced it brings the same again.)
+                let left_over = e.stream != current;
+                if !left_over {
+                    newest = newest.max(e.id);
+                    if gap.is_none() {
+                        last_good = last_good.max(e.id);
+                    }
                 }
                 if e.flags & HISTORY_DONE != 0 {
+                    if left_over {
+                        continue;
+                    }
                     log("replay done");
                     if replay_started.take().is_some_and(|t| t.elapsed() > LONG_REPLAY) {
-                        save_when_applied = Some(max_id);
+                        save_when_applied = Some(newest);
                     }
                     shared.replaying.store(false, Ordering::Relaxed);
                     if gap.is_none() {
-                        replays = 0;
+                        (replays, starting) = (0, false);
                     }
                     continue;
                 }
@@ -1268,6 +1331,14 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         }
         let now = Instant::now();
         pace.sort(&mut dirs, now);
+        // What the index is as of, once `dirs` are applied: with a gap, only
+        // up to its start; with folders held back, up to their first event.
+        let (upto, replaying) = (newest.min(pace.floor().saturating_sub(1)), shared.replaying.load(Ordering::Relaxed));
+        let as_of = |id: u64| match gap {
+            Some((from, _)) => id.min(from),
+            None if replaying => id,
+            None => id.max(upto),
+        };
         if !dirs.is_empty() {
             // The folders listed now (a held one is told when it is due).
             let hooks = shared.on_change.read().unwrap();
@@ -1299,31 +1370,42 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                         rebuild = true;
                     }
                 }
-                // With a gap, everything is applied only up to its start;
-                // with folders held back, only up to their first event.
-                live.event_id = match gap {
-                    Some((from, _)) => live.event_id.min(from),
-                    None => live.event_id.max(max_id.min(pace.floor().saturating_sub(1))),
-                };
+                live.event_id = as_of(live.event_id);
                 trees.append(&mut live.trees);
             }
             let (rec, flat): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|(_, (r, _))| *r);
             trees.extend(rec.into_iter().map(|(p, _)| p));
             let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
         }
-        let replay = gap.filter(|(_, at)| at.elapsed() >= REPLAY_QUIET).map(|(from, _)| from);
-        if rebuild || (replay.is_some() && replays >= 3) {
+        // (A replay's last word, that it's done, brings no folder with it.)
+        let id = shared.live.read().unwrap().as_ref().unwrap().event_id;
+        if as_of(id) != id {
+            shared.live.write().unwrap().as_mut().unwrap().event_id = as_of(id);
+        }
+        let replay = gap.filter(|(_, at)| at.elapsed() >= replay_quiet(replays)).map(|(from, _)| from);
+        if rebuild || (replay.is_some() && replays >= REPLAYS_MAX) {
             let why = match root_flags {
                 f if f & KERNEL_DROPPED != 0 => "kernel dropped events",
                 0 => "events dropped again while replaying",
                 _ => "history unavailable",
             };
-            relist_changed(shared, why, root_flags);
+            let replaying = shared.replaying.load(Ordering::Relaxed);
+            let settled = !replaying && pace.held.is_empty();
+            relist_changed(shared, why, root_flags, settled);
+            // (At the start it's saved, as a long replay is: else the next
+            // start goes through all of that again. Once that replay's done,
+            // if it isn't.)
+            if starting && !replaying {
+                save_when_applied = Some(if settled { 0 } else { newest });
+                starting = false;
+            }
             (gap, replays) = (None, 0);
         } else if let Some(from) = replay {
             log(format!("FSEvents dropped events before we read them: replaying from {from}"));
             shared.watch(from);
-            replay_started = Some(Instant::now());
+            if starting {
+                replay_started.get_or_insert_with(Instant::now);
+            }
             (gap, replays) = (None, replays + 1);
         } else if had_events && gap.is_none() && pace.held.is_empty() && !shared.replaying.load(Ordering::Relaxed) {
             // Everything up to this batch is applied (a change's event can
@@ -1338,27 +1420,32 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         }
         if !shared.owner() && (owner_wrote || last_follow.elapsed() > FOLLOW_EVERY) {
             last_follow = Instant::now();
-            if !try_upgrade(shared) {
-                shared.follow();
+            if try_upgrade(shared) {
+                // (What the last owner's index lacked is applied before it's
+                // saved: it says there what it lacks.)
+                continue;
+            }
+            if shared.follow() {
+                // (Replaying from its save, which is before any gap.)
+                gap = None;
             }
         }
         if !shared.owner() {
             continue;
         }
-        let (pending, stale, applied) = {
+        let (due, applied) = {
             let g = shared.live.read().unwrap();
             let live = g.as_ref().unwrap();
-            (live.over.len() + live.dead_count, live.event_id != live.base.event_id, live.event_id)
+            let stale = live.event_id != live.base.event_id;
+            (fold_due(live.over.len(), live.dead_count, live.base.n, stale, last_save.elapsed()), live.event_id)
         };
         let asked = shared.save_requested.swap(false, Ordering::Relaxed);
         let replayed = save_when_applied.is_some_and(|upto| applied >= upto);
-        let grown = pending > COMPACT_PENDING_MAX || (pending > COMPACT_PENDING && last_save.elapsed() > COMPACT_GAP);
-        if asked || replayed || grown || (stale && last_save.elapsed() > COMPACT_EVERY) {
-            if replayed {
-                log("saving what the replay brought in");
-                save_when_applied = None;
-            }
-            compact(shared);
+        let why = if replayed { Some("what changed since the last run") } else { due.or(asked.then_some("as asked")) };
+        if let Some(why) = why {
+            // (Whatever it's for, all that's applied is saved.)
+            save_when_applied = save_when_applied.filter(|&upto| applied < upto);
+            compact(shared, why);
             last_save = Instant::now();
         }
     }
@@ -1395,6 +1482,137 @@ mod tests {
     fn home_with_trailing_slash() {
         assert_eq!(gated("/h/")[0], b"/h/Desktop");
         assert_eq!(follower("home", "/h//").home(), "/h");
+    }
+
+    /// When the overlay's folded in: a big delete waits its turn, however
+    /// big; a changed file counts once; and only a great many additions
+    /// can't wait.
+    #[test]
+    fn when_to_fold() {
+        let (min, n) = (Duration::from_secs(60), 8_000_000);
+        assert_eq!(fold_due(0, 3_000_000, n, true, min), None);
+        assert_eq!(fold_due(0, 3_000_000, n, true, 21 * min), Some("much of it gone"));
+        assert_eq!(fold_due(60_000, 60_000, n, true, 19 * min), None);
+        assert_eq!(fold_due(60_000, 60_000, n, true, 21 * min), Some("many changes"));
+        assert_eq!(fold_due(30_000, 30_000, n, true, 21 * min), None);
+        assert_eq!(fold_due(400_001, 0, n, true, min), Some("a great many changes"));
+        assert_eq!(fold_due(10, 10, n, true, 13 * 60 * min), Some("twice a day"));
+        assert_eq!(fold_due(0, 0, n, false, 13 * 60 * min), None);
+        // (A small disk isn't folded every 20 minutes for a few gone.)
+        assert_eq!(fold_due(0, 40_000, 100_000, true, 21 * min), None);
+    }
+
+    /// Each replay that drops events again waits longer for the next.
+    #[test]
+    fn replays_back_off() {
+        assert_eq!([0, 1, 2, 3, 4, 99].map(|n| replay_quiet(n).as_secs()), [2, 4, 8, 16, 30, 30]);
+    }
+
+    /// The apply loop, on an index of `root`, told by the test of what
+    /// changed as FSEvents would: (folder, event id, flags, stream).
+    struct Told {
+        shared: Arc<Shared>,
+        tx: Sender<Vec<fsevents::Event>>,
+        stream: u32,
+        _engine: Engine,
+    }
+
+    impl Told {
+        fn new(name: &str, root: &[u8], replaying: bool) -> Told {
+            let engine = follower(name, "/h");
+            let shared = engine.s.clone();
+            *shared.live.write().unwrap() = Some(Live::new(crate::live::tests::base_for(root)));
+            shared.replaying.store(replaying, Ordering::Relaxed);
+            let stream = shared.streams.fetch_add(1, Ordering::Relaxed) + 1;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let s = shared.clone();
+            std::thread::spawn(move || apply_loop(&s, rx));
+            Told { shared, tx, stream, _engine: engine }
+        }
+
+        fn tell(&self, path: &[u8], id: u64, flags: u32, stream: u32) {
+            self.tx.send(vec![fsevents::Event { path: path.to_vec(), flags, id, stream }]).unwrap();
+        }
+
+        fn as_of(&self) -> u64 {
+            self.shared.live.read().unwrap().as_ref().unwrap().event_id
+        }
+
+        /// Whether it comes true, within 5 seconds.
+        fn comes(&self, true_now: impl Fn(&Live) -> bool) -> bool {
+            let until = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < until {
+                if true_now(self.shared.live.read().unwrap().as_ref().unwrap()) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fsearch-told-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    /// While history's replayed, in no order, the index isn't said to be as
+    /// of any of it: only once that's done, by the stream that's on now.
+    #[test]
+    fn as_of_once_replayed() {
+        let d = scratch("replay");
+        let root = d.as_os_str().as_bytes();
+        let t = Told::new("replay", root, true);
+        let has = |name: &str| {
+            let p = crate::live::join(root, name.as_bytes());
+            move |l: &Live| l.over.contains_key(&p)
+        };
+        let made = |name: &str, id, stream| {
+            std::fs::write(d.join(name), "x").unwrap();
+            t.tell(root, id, 0, stream);
+        };
+        made("a", 900, t.stream);
+        assert!(t.comes(has("a")));
+        assert_eq!(t.as_of(), 0, "older ones may be on their way");
+        // (A replaced stream's: applied, but what it says is done isn't.)
+        made("b", 950, t.stream - 1);
+        t.tell(b"/", 0, HISTORY_DONE, t.stream - 1);
+        assert!(t.comes(has("b")));
+        assert_eq!(t.as_of(), 0);
+        t.tell(root, 40, 0, t.stream);
+        t.tell(b"/", 0, HISTORY_DONE, t.stream);
+        assert!(t.comes(|l| l.event_id == 900));
+        // From then on, as they come.
+        made("c", 960, t.stream);
+        assert!(t.comes(|l| l.event_id == 960) && t.comes(has("c")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Every folder that's changed is listed when events are dropped. What
+    /// that can't find (files edited in place) may be in a replay that's not
+    /// done: only then is the index as of the newest.
+    #[test]
+    fn as_of_once_relisted() {
+        let d = scratch("relist");
+        let root = d.as_os_str().as_bytes();
+        let t = Told::new("relist", root, true);
+        // (Nothing on the disk is newer than that, so nothing's listed.)
+        let far = crate::query::now_secs() + 10_000;
+        let dropped = |id| {
+            t.shared.live.write().unwrap().as_mut().unwrap().synced_at = far;
+            t.tell(b"/", id, MUST_SCAN_SUBDIRS | KERNEL_DROPPED, t.stream);
+            assert!(t.comes(|l| l.synced_at < far));
+        };
+        dropped(900);
+        assert_eq!(t.as_of(), 0);
+        t.tell(b"/", 0, HISTORY_DONE, t.stream);
+        assert!(t.comes(|l| l.event_id == 900));
+        let now = fsevents::current_id();
+        dropped(901);
+        assert!(t.comes(|l| l.event_id >= now));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Skip entries are folders however written: "/a/" is /a, and an empty

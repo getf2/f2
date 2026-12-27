@@ -18,10 +18,12 @@ Search is [fsearch](https://github.com/noahdunnagan/fsearch), linked in
     (renaming several), `customize` (Customize Folder), `arrange` (icons
     placed freely; `src/ds_store.rs` reads Finder's .DS_Store);
   - `places` (the sidebar, Recents, tags, Smart Folders, the network, the
-    Trash), `filters` and `search_tips` (the search's filters), `servers`
-    (servers over SSH), `airdrop`;
-  - `transfer` (copy and move), `selection`, `undo`, `dnd` and `motion`
-    (drag and drop).
+    Trash), `around` (the disks mounted and cloud drives, looked at for every
+    tab together), `filters` and `search_tips` (the search's filters),
+    `servers` (servers over SSH), `airdrop`;
+  - `transfer` (copy and move), `selection`, `undo` (and what's done in turn
+    off the main thread: undo, Put Back, Delete Immediately), `dnd` and
+    `motion` (drag and drop).
 - `src/listing.rs` the item model; `src/fileops.rs` file operations;
   `src/icons.rs` icons and thumbnails; `src/info.rs` Get Info;
   `src/style.rs` Finder's look; `src/archives.rs` archives as folders;

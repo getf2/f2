@@ -6,6 +6,7 @@
 
 mod actions;
 mod airdrop;
+mod around;
 mod chrome;
 mod columns;
 mod gallery;
@@ -32,9 +33,10 @@ mod sheets;
 mod transfer;
 mod undo;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -56,6 +58,7 @@ use crate::macos;
 use crate::search::Search;
 use crate::settings::{Column, FolderView, GroupBy, Settings};
 use crate::style::Palette;
+use around::Around;
 use menu::Command;
 use places::{Place, Virtual};
 
@@ -114,13 +117,6 @@ fn path_folders(path: &Path) -> Vec<PathBuf> {
         }
         None => down(path),
     }
-}
-
-/// What's in /Volumes, to notice mounts and ejects.
-fn volume_names() -> Vec<OsString> {
-    let mut names: Vec<_> = std::fs::read_dir("/Volumes").into_iter().flatten().flatten().map(|v| v.file_name()).collect();
-    names.sort();
-    names
 }
 
 /// Where the window is: a folder, or a list of found items (Recents, a
@@ -214,7 +210,8 @@ pub struct Finder {
     anchor: Option<PathBuf>,
     /// An item took this mouse press (so the empty space under it didn't).
     pressed_item: bool,
-    history: undo::History,
+    /// (Shared with what's undoing: it's seen through if the tab closes.)
+    history: Rc<RefCell<undo::History>>,
     view: View,
     sort: (SortKey, bool),
     group: GroupBy,
@@ -278,7 +275,8 @@ pub struct Finder {
     palette: Palette,
     favorites: Vec<Place>,
     locations: Vec<Place>,
-    volumes_seen: Vec<OsString>,
+    /// The disks, and whether search is ready (every tab's).
+    around: Entity<Around>,
     /// Free space on the volume of the folder shown.
     available: Option<u64>,
     /// Where a press in the toolbar started: moving from there drags the
@@ -291,7 +289,6 @@ pub struct Finder {
     notice: Option<SharedString>,
     notice_task: Task<()>,
     timing: SharedString,
-    index_status: SharedString,
     title_dirty: bool,
     /// A server being connected to, shown meanwhile (see `servers`).
     connecting: Option<servers::Connecting>,
@@ -326,6 +323,9 @@ impl Finder {
         cx: &mut Context<Self>,
     ) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let around = Around::shared(&search, cx);
+        let settings = Settings::get(cx);
+        let (mut sidebar_seen, mut on_top_seen) = ((settings.sidebar.clone(), settings.favorites.clone()), settings.folders_on_top);
         let subscriptions = vec![
             cx.subscribe_in(&query, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.run_search(cx),
@@ -338,13 +338,28 @@ impl Finder {
                 Theme::sync_system_appearance(Some(window), cx);
                 cx.notify();
             }),
-            // Settings changed (in another window): show them.
-            cx.observe_global::<Settings>(|this, cx| {
-                this.favorites = places::favorites(cx);
-                this.locations = places::locations(cx);
-                if !this.flat() {
-                    this.refresh_in_place(cx);
+            // Settings changed (in another window): show them. (They change
+            // all the time, as folders are visited: the sidebar and the rows
+            // are done again only for what they're made from.)
+            cx.observe_global::<Settings>(move |this, cx| {
+                let settings = Settings::get(cx);
+                let sidebar = (settings.sidebar.clone(), settings.favorites.clone());
+                let on_top = settings.folders_on_top;
+                if sidebar != sidebar_seen {
+                    sidebar_seen = sidebar;
+                    this.favorites = places::favorites(cx);
+                    this.show_disks(cx);
                 }
+                if on_top != on_top_seen {
+                    on_top_seen = on_top;
+                    if !this.flat() {
+                        this.refresh_in_place(cx);
+                    }
+                }
+                cx.notify();
+            }),
+            cx.observe(&around, |this, _, cx| {
+                this.show_disks(cx);
                 cx.notify();
             }),
         ];
@@ -391,7 +406,7 @@ impl Finder {
             chosen: HashSet::new(),
             anchor: None,
             pressed_item: false,
-            history: undo::History::default(),
+            history: Default::default(),
             view: fv.view,
             sort: (fv.sort, fv.ascending),
             group: fv.group,
@@ -430,8 +445,8 @@ impl Finder {
             icons,
             palette: Palette::for_window(window),
             favorites: places::favorites(cx),
-            locations: places::locations(cx),
-            volumes_seen: volume_names(),
+            locations: places::locations(&around.read(cx).disks, &Settings::get(cx).sidebar),
+            around,
             available: None,
             drag_from: None,
             resizing: None,
@@ -439,7 +454,6 @@ impl Finder {
             notice: None,
             notice_task: Task::ready(()),
             timing: "".into(),
-            index_status: "".into(),
             title_dirty: true,
             connecting: None,
             next_connect: 0,
@@ -456,7 +470,6 @@ impl Finder {
         this.load(select, cx);
         this.receive_icons(finished, cx);
         this.watch_disk(cx);
-        this.poll_index_status(cx);
         // Once, ask for Full Disk Access: else macOS asks about each guarded
         // folder as it's opened.
         if !macos::full_disk_access() && !Settings::get(cx).asked_full_disk_access {
@@ -1736,39 +1749,9 @@ impl Finder {
         .detach();
     }
 
-    fn poll_index_status(&mut self, cx: &mut Context<Self>) {
-        let search = self.search.clone();
-        if search.is_none() {
-            self.index_status = "fsearch unavailable".into();
-        }
-        cx.spawn(async move |this, cx| {
-            loop {
-                // (Only while search is getting ready, the first time: how many
-                // files it knows is nothing to most people.)
-                let status: Option<SharedString> = search.as_ref().map(|s| if s.ready() { SharedString::default() } else { "Getting search ready…".into() });
-                let alive = this.update(cx, |this, cx| {
-                    if let Some(status) = status
-                        && this.index_status != status
-                    {
-                        this.index_status = status;
-                        cx.notify();
-                    }
-                    // Something mounted or ejected (/Volumes isn't followed
-                    // by FSEvents without Full Disk Access).
-                    let volumes = volume_names();
-                    if volumes != this.volumes_seen {
-                        this.volumes_seen = volumes;
-                        this.locations = places::locations(cx);
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-            }
-        })
-        .detach();
+    /// The sidebar's Locations, as the disks are now.
+    fn show_disks(&mut self, cx: &App) {
+        self.locations = places::locations(&self.around.read(cx).disks, &Settings::get(cx).sidebar);
     }
 
     /// The toolbar's title: the folder, the found items, or the search.

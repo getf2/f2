@@ -165,7 +165,7 @@ fn apply(plan: &Plan) -> Result<Op, String> {
     match result {
         Ok(()) => Ok(done),
         Err(e) => {
-            let undone = done.revert().err().map(|u| format!(" Some items kept their new names: {u}")).unwrap_or_default();
+            let undone = done.revert().1.map(|u| format!(" Some items kept their new names: {u}")).unwrap_or_default();
             Err(format!("The items couldn't be renamed: {e}.{undone}"))
         }
     }
@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(listed(&dir), ["File2.txt", "File3.txt"]);
         assert_eq!(std::fs::read_to_string(dir.join("File3.txt")).unwrap(), "File2.txt");
         // Undo puts all of it back.
-        op.revert().unwrap();
+        assert!(op.revert().1.is_none());
         assert_eq!(listed(&dir), ["File1.txt", "File2.txt"]);
         std::fs::remove_dir_all(dir).unwrap();
     }

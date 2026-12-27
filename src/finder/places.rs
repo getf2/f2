@@ -8,17 +8,20 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, TimeZone};
 use gpui::*;
 use serde::{Deserialize, Serialize};
 
+use super::around::Disks;
 use super::menu::TAGS;
+use super::undo::Step;
 use super::{Finder, display_name, home, icloud};
 use crate::listing::{self, Entry};
 use crate::macos;
-use crate::settings::{Favorite, GroupBy, Settings};
+use crate::settings::{Favorite, GroupBy, Settings, Sidebar};
 
 /// Found items shown in place of a folder.
 #[derive(Clone, PartialEq, Debug)]
@@ -145,34 +148,24 @@ pub(super) fn favorites(cx: &App) -> Vec<Place> {
     places
 }
 
-/// iCloud and Locations: iCloud Drive, the startup disk, what's mounted,
-/// cloud drives, the network.
-pub(super) fn locations(cx: &App) -> Vec<Place> {
-    let sidebar = Settings::get(cx).sidebar.clone();
-    let home = home();
+/// iCloud and Locations, as Settings say: iCloud Drive, the startup disk,
+/// what's mounted, cloud drives, the network.
+pub(super) fn locations(disks: &Disks, sidebar: &Sidebar) -> Vec<Place> {
+    let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut locations = Vec::new();
-    // (Its parent, not the folder: that's consent-gated, so even a stat
-    // can raise a privacy prompt.)
-    if sidebar.icloud && home.join("Library/Mobile Documents").exists() {
+    if sidebar.icloud && disks.icloud {
         locations.push(Place::new("icloud", "iCloud Drive", Goes::Folder(icloud())));
     }
     locations.push(Place::new("internaldrive", "Macintosh HD", Goes::Folder("/".into())));
-    // The startup disk is in /Volumes too, as a link to /; and a folder left
-    // there isn't a volume.
     if sidebar.external_disks {
-        for volume in std::fs::read_dir("/Volumes").into_iter().flatten().flatten() {
-            let path = volume.path();
-            let (mounted, ejectable) = macos::volume_flags(&path);
-            if mounted && volume.file_type().is_ok_and(|t| !t.is_symlink()) {
-                let symbol = if ejectable { "externaldrive" } else { "internaldrive" };
-                let name = volume.file_name().to_string_lossy().into_owned();
-                locations.push(Place { ejectable, ..Place::new(symbol, name, Goes::Folder(path)) });
-            }
+        for (path, ejectable) in &disks.volumes {
+            let symbol = if *ejectable { "externaldrive" } else { "internaldrive" };
+            locations.push(Place { ejectable: *ejectable, ..Place::new(symbol, name(path), Goes::Folder(path.clone())) });
         }
     }
     if sidebar.cloud_storage {
-        for provider in std::fs::read_dir(home.join("Library/CloudStorage")).into_iter().flatten().flatten() {
-            let name = provider.file_name().to_string_lossy().into_owned();
+        for path in &disks.cloud {
+            let name = name(path);
             // "GoogleDrive-me@example.com" is Google Drive.
             let base = name.split('-').next().unwrap_or(&name);
             let shown = match base {
@@ -182,7 +175,7 @@ pub(super) fn locations(cx: &App) -> Vec<Place> {
                 "Box" => "Box",
                 other => other,
             };
-            locations.push(Place::new("cloud", shown.to_string(), Goes::Folder(provider.path())));
+            locations.push(Place::new("cloud", shown.to_string(), Goes::Folder(path.clone())));
         }
     }
     if sidebar.network {
@@ -424,26 +417,15 @@ impl Finder {
 
     /// Put Back: items trashed here go back where they were.
     pub(super) fn put_back(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let known = trash_records();
-        let mut moved = Vec::new();
-        for path in paths {
-            let Some(original) = known.get(&path) else {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                self.show_notice(format!("{} doesn't know where “{name}” came from (it was trashed elsewhere).", crate::APP_NAME), cx);
-                continue;
-            };
-            if let Some(parent) = original.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match crate::fileops::move_item(&path, original) {
-                Ok(()) => moved.push((path, original.clone())),
-                Err(e) => self.show_notice(e.to_string(), cx),
-            }
+        let paths = self.staying(paths);
+        if !paths.is_empty() {
+            self.in_turn(Step::PutBack(paths), cx);
         }
-        forget_trashed(moved.iter().map(|(t, _)| t.clone()));
-        let dirs: Vec<PathBuf> = moved.iter().flat_map(|(a, b)| [a, b]).filter_map(|p| p.parent().map(Into::into)).collect();
-        self.record(super::undo::Op::moved(moved));
-        self.reload_folders(&dirs, cx);
+    }
+
+    /// `paths`, less those already on their way out.
+    fn staying(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        paths.into_iter().filter(|p| !self.motions.is_leaving(p)).collect()
     }
 
     /// Empty the Trash, asking first (as Settings say).
@@ -482,24 +464,60 @@ impl Finder {
         if paths.iter().any(|p| crate::remote::is_remote(p)) {
             return self.delete_remote(paths, cx);
         }
-        let mut failed = None;
-        for path in &paths {
-            let gone = match path.symlink_metadata() {
-                Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
-                Ok(_) => std::fs::remove_file(path),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = gone {
-                failed = Some(e.to_string());
-            }
+        let paths = self.staying(paths);
+        if !paths.is_empty() {
+            self.in_turn(Step::Delete(paths), cx);
         }
-        forget_trashed(paths.iter().cloned());
-        if let Some(e) = failed {
-            self.show_notice(e, cx);
-        }
-        let dirs: Vec<PathBuf> = paths.iter().filter_map(|p| p.parent().map(Into::into)).collect();
-        self.reload_folders(&dirs, cx);
     }
+}
+
+/// Put `paths`, in the Trash, back where they came from: those it moved, and
+/// what to say of the others (the last of them).
+pub(super) fn put_back_all(paths: &[PathBuf]) -> (Vec<(PathBuf, PathBuf)>, Option<String>) {
+    let (moved, failed) = move_back(paths, &trash_records());
+    forget_trashed(&moved.iter().map(|(trashed, _)| trashed.clone()).collect::<Vec<_>>());
+    (moved, failed)
+}
+
+fn move_back(paths: &[PathBuf], known: &HashMap<PathBuf, PathBuf>) -> (Vec<(PathBuf, PathBuf)>, Option<String>) {
+    let (mut moved, mut failed) = (Vec::new(), None);
+    for path in paths {
+        let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Some(original) = known.get(path) else {
+            failed = Some(format!("{} doesn't know where “{}” came from (it was trashed elsewhere).", crate::APP_NAME, name(path)));
+            continue;
+        };
+        // (A file moved there would replace it, for good.)
+        if original.symlink_metadata().is_ok() {
+            failed = Some(format!("Can't put back “{0}”: there's another “{0}” in its place now.", name(original)));
+            continue;
+        }
+        if let Some(parent) = original.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match crate::fileops::move_item(path, original) {
+            Ok(()) => moved.push((path.clone(), original.clone())),
+            Err(e) => failed = Some(e.to_string()),
+        }
+    }
+    (moved, failed)
+}
+
+/// Delete `paths` for good: what to say of those that couldn't be (the last
+/// of them).
+pub(super) fn delete_all(paths: &[PathBuf]) -> Option<String> {
+    let mut failed = None;
+    for path in paths {
+        let gone = match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+            Ok(_) => std::fs::remove_file(path),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = gone {
+            failed = Some(e.to_string());
+        }
+    }
+    failed
 }
 
 /// Why a folder couldn't be listed, in words that help.
@@ -557,17 +575,35 @@ fn records_file() -> PathBuf {
     crate::settings::data_dir().join("trash.json")
 }
 
+/// The records are read, changed and kept one at a time: things are trashed,
+/// put back and deleted on several threads, and one mustn't undo another's.
+static RECORDS: Mutex<()> = Mutex::new(());
+
 fn trash_records() -> HashMap<PathBuf, PathBuf> {
-    std::fs::read(records_file()).ok().and_then(|b| serde_json::from_slice::<TrashRecords>(&b).ok()).unwrap_or_default().0
+    let _one = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    read_records(&records_file())
 }
 
-fn save_records(records: HashMap<PathBuf, PathBuf>) {
-    let file = records_file();
+fn read_records(file: &Path) -> HashMap<PathBuf, PathBuf> {
+    std::fs::read(file).ok().and_then(|b| serde_json::from_slice::<TrashRecords>(&b).ok()).unwrap_or_default().0
+}
+
+/// `change` the records in `file`, and keep them if it did (it says so).
+fn change_records(file: &Path, change: impl FnOnce(&mut HashMap<PathBuf, PathBuf>) -> bool) {
+    let _one = RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut records = read_records(file);
+    if !change(&mut records) {
+        return;
+    }
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(json) = serde_json::to_vec(&TrashRecords(records)) {
-        let _ = std::fs::write(file, json);
+    // (Whole or not at all, if F2 quits meanwhile.)
+    let new = file.with_extension("json.tmp");
+    if let Ok(json) = serde_json::to_vec(&TrashRecords(records))
+        && std::fs::write(&new, json).is_ok()
+    {
+        let _ = std::fs::rename(new, file);
     }
 }
 
@@ -578,23 +614,25 @@ pub(crate) fn is_trashed(path: &Path) -> bool {
 
 /// Remember where trashed items came from: (from, where in the Trash).
 pub(crate) fn remember_trashed(moved: &[(PathBuf, PathBuf)]) {
-    let mut records = trash_records();
-    for (from, to) in moved {
-        records.insert(to.clone(), from.clone());
+    if !moved.is_empty() {
+        change_records(&records_file(), |records| {
+            records.extend(moved.iter().map(|(from, to)| (to.clone(), from.clone())));
+            true
+        });
     }
-    save_records(records);
 }
 
-fn forget_trashed(paths: impl Iterator<Item = PathBuf>) {
-    let mut records = trash_records();
-    for path in paths {
-        records.remove(&path);
+pub(super) fn forget_trashed(paths: &[PathBuf]) {
+    if !paths.is_empty() {
+        change_records(&records_file(), |records| paths.iter().filter(|p| records.remove(*p).is_some()).count() > 0);
     }
-    save_records(records);
 }
 
 fn forget_trashed_all() {
-    save_records(HashMap::new());
+    change_records(&records_file(), |records| {
+        records.clear();
+        true
+    });
 }
 
 /// Items in groups, as Finder's Group By makes them: (heading, items), in
@@ -649,4 +687,66 @@ pub(super) fn group(items: Vec<Entry>, by: GroupBy, sizes: &HashMap<PathBuf, u64
     }
     groups.sort_by(|a, b| a.0.cmp(&b.0));
     groups.into_iter().map(|((_, title), members)| (title.into(), members)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("f2-places-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Things trashed and put back on several threads at once: none of the
+    /// records lost, and never a half-written file read.
+    #[test]
+    fn trash_records_kept_by_many_at_once() {
+        let dir = scratch("records");
+        let file = dir.join("data/trash.json");
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let file = &file;
+                s.spawn(move || {
+                    for i in 0..25 {
+                        let (kept, gone) = (PathBuf::from(format!("/t/{t}-{i}")), PathBuf::from(format!("/t/gone-{t}-{i}")));
+                        super::change_records(file, |r| {
+                            r.extend([(kept, "/from".into()), (gone.clone(), "/from".into())]);
+                            true
+                        });
+                        super::change_records(file, |r| r.remove(&gone).is_some());
+                    }
+                });
+            }
+        });
+        let records = super::read_records(&file);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(records.len(), 200);
+        assert!(!records.keys().any(|p| p.starts_with("/t/gone")) && records.contains_key(Path::new("/t/7-24")));
+    }
+
+    /// Put back where it was (its folder made again if it's gone), but never
+    /// over something there now, even the other of two trashed from there.
+    #[test]
+    fn put_back_never_replaces() {
+        let dir = scratch("put-back");
+        let trash = dir.join("trash");
+        std::fs::create_dir_all(&trash).unwrap();
+        let (home, gone) = (dir.join("letter.txt"), dir.join("Gone/note.txt"));
+        for (name, text) in [("letter.txt", "newer"), ("letter 2.txt", "older"), ("note.txt", "note"), ("stray.txt", "?")] {
+            std::fs::write(trash.join(name), text).unwrap();
+        }
+        let known =
+            [(trash.join("letter.txt"), home.clone()), (trash.join("letter 2.txt"), home.clone()), (trash.join("note.txt"), gone.clone())].into();
+        let paths = ["letter.txt", "stray.txt", "note.txt", "letter 2.txt"].map(|n| trash.join(n));
+        let (moved, failed) = super::move_back(&paths, &known);
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+        let (first, second, note) = (read(&home), read(&trash.join("letter 2.txt")), read(&gone));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((first.as_str(), second.as_str(), note.as_str()), ("newer", "older", "note"));
+        assert_eq!(moved, [(trash.join("letter.txt"), home), (trash.join("note.txt"), gone)]);
+        assert_eq!(failed.as_deref(), Some("Can't put back “letter.txt”: there's another “letter.txt” in its place now."));
+    }
 }

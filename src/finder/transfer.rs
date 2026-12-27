@@ -132,11 +132,12 @@ pub(super) struct Conflicts {
     dir: PathBuf,
 }
 
-/// A copy or move under way.
+/// A copy or move under way (`progress`: how far, and to stop it), or
+/// something else that takes a while (an undo, deleting).
 pub(super) struct Job {
     pub(super) id: usize,
     pub(super) label: SharedString,
-    pub(super) progress: Arc<Progress>,
+    pub(super) progress: Option<Arc<Progress>>,
     pub(super) started: Instant,
 }
 
@@ -223,10 +224,7 @@ impl Finder {
         self.leave(&leaving, cx);
         let progress = Arc::new(Progress::default());
         let watched = progress.clone();
-        self.next_job += 1;
-        let id = self.next_job;
-        self.jobs.push(Job { id, label: label.clone().into(), progress: progress.clone(), started: Instant::now() });
-        self.tick_jobs(cx);
+        let id = self.start_job(label.clone(), Some(progress.clone()), cx);
         cx.spawn(async move |this, cx| {
             if !leaving.is_empty() {
                 cx.background_executor().timer(super::motion::LEAVE).await;
@@ -322,7 +320,10 @@ impl Finder {
                 .border_t_1()
                 .border_color(palette.separator)
                 .children(shown.into_iter().map(|job| {
-                    let (total, done) = (job.progress.total.load(Ordering::Relaxed), job.progress.done.load(Ordering::Relaxed));
+                    let Some(progress) = job.progress.clone() else {
+                        return div().text_size(px(11.)).text_color(palette.label).truncate().child(job.label.clone());
+                    };
+                    let (total, done) = (progress.total.load(Ordering::Relaxed), progress.done.load(Ordering::Relaxed));
                     let fraction = if total == 0 { 0. } else { (done as f32 / total as f32).min(1.) };
                     // How fast, and how long it'll take (once there's enough to tell).
                     let secs = job.started.elapsed().as_secs_f64();
@@ -331,7 +332,6 @@ impl Finder {
                         Some(pace) => format!("{} of {} · {}/s · {}", human_size(done.min(total)), human_size(total), human_size(pace as u64), time_left(total.saturating_sub(done) as f64 / pace)),
                         None => format!("{} of {}", human_size(done.min(total)), human_size(total)),
                     };
-                    let progress = job.progress.clone();
                     div()
                         .flex()
                         .items_center()

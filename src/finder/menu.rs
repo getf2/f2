@@ -1167,7 +1167,7 @@ impl Finder {
             let result = cx.background_executor().spawn(async move { macos::eject(&target) }).await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => this.locations = super::places::locations(cx),
+                    Ok(()) => this.around.update(cx, |around, cx| around.look(cx)),
                     Err(e) => this.show_notice(format!("“{name}” couldn't be ejected: {e}"), cx),
                 }
                 cx.notify();

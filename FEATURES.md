@@ -65,7 +65,7 @@ more detail.
   - Spring-loaded folders, which blink just before they open, as Finder's do.
 - AirDrop without Finder.
 - Undo and redo for everything.
-- The Trash: Put Back, Empty Trash, Delete Immediately. Moving to it and emptying it make Finder's sounds (unless they're off in System Settings › Sound).
+- The Trash: Put Back (never over something new in its place), Empty Trash, Delete Immediately. Moving to it and emptying it make Finder's sounds (unless they're off in System Settings › Sound).
 - **Get Info** window, like Finder's:
   - Tags and More Info (dimensions, duration, pages, where from, last opened).
   - Locked, Hide extension, comments.

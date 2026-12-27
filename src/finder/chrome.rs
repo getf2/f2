@@ -267,7 +267,7 @@ impl Finder {
                             .flex_col()
                             .text_size(px(11.))
                             .text_color(palette.tertiary)
-                            .when(!self.index_status.is_empty(), |d| d.child(self.index_status.clone()))
+                            .children(Some(self.around.read(cx).search.clone()).filter(|s| !s.is_empty()))
                             .when(!macos::full_disk_access(), |d| {
                                 d.child(
                                     div()

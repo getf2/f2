@@ -599,10 +599,7 @@ impl Finder {
         let what = if n == 1 { format!("“{}”", paths[0].file_name().unwrap_or_default().to_string_lossy()) } else { count(n, "item") };
         let label = format!("{} {what} to “{}”", if moving { "Moving" } else { "Copying" }, super::display_name(&dir));
         let progress = Arc::new(Progress::default());
-        self.next_job += 1;
-        let id = self.next_job;
-        self.jobs.push(super::transfer::Job { id, label: label.into(), progress: progress.clone(), started: Instant::now() });
-        self.tick_jobs(cx);
+        let id = self.start_job(label, Some(progress.clone()), cx);
         let watched = progress.clone();
         let into = dir.clone();
         cx.spawn(async move |this, cx| {

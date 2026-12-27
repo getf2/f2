@@ -143,6 +143,7 @@ impl Finder {
     pub(super) fn render_files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // (Filled in again as the rows are drawn: see `watch_git`.)
         self.on_screen.clear();
+        self.drag_all = self.dragged_selection();
         if self.virtual_folder == Some(super::places::Virtual::AirDrop) && !self.searching {
             return self.render_airdrop(window, cx);
         }
@@ -429,7 +430,6 @@ impl Finder {
         let palette = self.palette;
         let icon_px = (LIST_ICON * window.scale_factor()).round() as u32;
         let focused = self.focus.is_focused(window);
-        let selection = self.dragged_selection();
         let columns = self.fitting_columns(cx);
         let show_all = Settings::get(cx).show_all_extensions;
         let row_height = (self.text_size + 7.).max(ROW_HEIGHT);
@@ -470,7 +470,7 @@ impl Finder {
             if ix >= self.rows.len() {
                 continue;
             }
-            let dragged = self.dragged_from(ix, &selection, window);
+            let dragged = self.dragged_from(ix, window);
             let entry = &self.rows[ix];
             let selected = self.is_chosen(ix);
             // Selected neighbors join into one rounded block.
@@ -658,8 +658,7 @@ impl Finder {
         let icon_px = (icon * window.scale_factor()).round() as u32;
         let focused = self.focus.is_focused(window);
         let show_all = Settings::get(cx).show_all_extensions;
-        let selection = self.dragged_selection();
-        let dragged = self.dragged_from(ix, &selection, window);
+        let dragged = self.dragged_from(ix, window);
         let entry = &self.rows[ix];
         let selected = self.is_chosen(ix);
         let shown = self.icons.get(entry, icon_px);

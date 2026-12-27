@@ -28,7 +28,7 @@ pub fn is_package(path: &Path) -> bool {
     *PACKAGES.lock().unwrap().entry(ext).or_insert_with_key(|ext| macos::is_package(ext)) && path.is_dir()
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Entry {
     pub name: SharedString,
     pub path: PathBuf,
@@ -136,21 +136,31 @@ pub enum SortKey {
 /// "Keep folders on top: in windows when sorting by name"). `sizes` are
 /// folders' sizes where known.
 pub fn sort(entries: &mut [Entry], key: SortKey, ascending: bool, folders_on_top: bool, sizes: &HashMap<PathBuf, u64>) {
+    // (Kinds and folders' sizes take looking up: once for each item, not at
+    // each comparison.)
+    let kinds: Vec<SharedString> = entries.iter().filter(|_| key == SortKey::Kind).map(Entry::kind_label).collect();
     let size = |e: &Entry| if e.is_dir { sizes.get(&e.path).copied().unwrap_or(0) } else { e.size };
-    entries.sort_by(|a, b| {
+    let sizes: Vec<u64> = entries.iter().filter(|_| key == SortKey::Size).map(size).collect();
+    let mut places: Vec<usize> = (0..entries.len()).collect();
+    places.sort_by(|&i, &j| {
+        let (a, b) = (&entries[i], &entries[j]);
         let order = match key {
             SortKey::Name => Ordering::Equal,
             SortKey::Modified => a.mtime.cmp(&b.mtime),
             SortKey::Created => a.created.cmp(&b.created),
             SortKey::Added => a.added.cmp(&b.added),
             SortKey::LastOpened => a.opened.cmp(&b.opened),
-            SortKey::Size => size(a).cmp(&size(b)),
-            SortKey::Kind => a.kind_label().cmp(&b.kind_label()),
+            SortKey::Size => sizes[i].cmp(&sizes[j]),
+            SortKey::Kind => kinds[i].cmp(&kinds[j]),
         }
         .then_with(|| natural_cmp(&a.name, &b.name));
         let order = if ascending { order } else { order.reverse() };
         if folders_on_top && key == SortKey::Name { b.is_dir.cmp(&a.is_dir).then(order) } else { order }
     });
+    if !places.is_sorted() {
+        let mut sorted: Vec<Entry> = places.into_iter().map(|i| std::mem::take(&mut entries[i])).collect();
+        entries.swap_with_slice(&mut sorted);
+    }
 }
 
 impl Entry {
@@ -267,6 +277,14 @@ pub fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
     Ok(std::fs::read_dir(dir)?.filter_map(|ent| Entry::from_path(ent.ok()?.path())).collect())
 }
 
+/// Whether a folder listed again (and sorted as before) shows the same: all
+/// there's to say of each item, and in the same order. The hidden ones don't
+/// count unless they're shown (macOS writes .DS_Store all the time).
+pub fn shows_same(now: &[Entry], before: &[Entry], show_hidden: bool) -> bool {
+    let shown = |e: &&Entry| show_hidden || !e.hidden;
+    now.iter().filter(shown).eq(before.iter().filter(shown))
+}
+
 /// `list_dir`, with when each was last opened looked up too (for that
 /// column, or sorting by it).
 pub fn list_dir_opened(dir: &Path) -> std::io::Result<Vec<Entry>> {
@@ -325,46 +343,55 @@ pub fn human_size(bytes: u64) -> String {
 }
 
 /// Case-insensitive, with digit runs compared as numbers ("file2" < "file10").
+/// (Asked hundreds of thousands of times for a big folder: nothing's copied,
+/// and ASCII, nearly all of it, goes a byte at a time.)
 fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    let (x, y) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0, 0);
     loop {
-        match (a.peek().copied(), b.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, _) => return Ordering::Less,
-            (_, None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
-                    let mut n = String::new();
-                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
-                        n.push(c);
-                        it.next();
-                    }
-                    n
-                };
-                let (na, nb) = (take(&mut a), take(&mut b));
-                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
-                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                if o != Ordering::Equal {
-                    return o;
-                }
-            }
-            (Some(x), Some(y)) => {
-                let o = x.to_lowercase().cmp(y.to_lowercase());
-                if o != Ordering::Equal {
-                    return o;
-                }
-                a.next();
-                b.next();
-            }
+        let (Some(&p), Some(&q)) = (x.get(i), y.get(j)) else {
+            // (The one with something left comes after.)
+            return (x.len() - i).cmp(&(y.len() - j));
+        };
+        let order = if p.is_ascii_digit() && q.is_ascii_digit() {
+            let (na, nb) = (digits(&x[i..]), digits(&y[j..]));
+            i += na.len();
+            j += nb.len();
+            let (na, nb) = (no_zeros(na), no_zeros(nb));
+            na.len().cmp(&nb.len()).then_with(|| na.cmp(nb))
+        } else if p.is_ascii() && q.is_ascii() {
+            i += 1;
+            j += 1;
+            p.to_ascii_lowercase().cmp(&q.to_ascii_lowercase())
+        } else {
+            let (Some(c), Some(d)) = (a[i..].chars().next(), b[j..].chars().next()) else { return Ordering::Equal };
+            i += c.len_utf8();
+            j += d.len_utf8();
+            c.to_lowercase().cmp(d.to_lowercase())
+        };
+        if order != Ordering::Equal {
+            return order;
         }
     }
+}
+
+/// The digits `s` starts with.
+fn digits(s: &[u8]) -> &[u8] {
+    &s[..s.iter().position(|c| !c.is_ascii_digit()).unwrap_or(s.len())]
+}
+
+/// Those after any leading zeros.
+fn no_zeros(s: &[u8]) -> &[u8] {
+    &s[s.iter().position(|&c| c != b'0').unwrap_or(s.len())..]
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
-    use super::{Entry, SortKey, human_size, sort};
+    use std::cmp::Ordering;
+
+    use super::{Entry, SortKey, human_size, list_dir, natural_cmp, shows_same, sort};
 
     #[test]
     fn sizes_as_finder_says_them() {
@@ -373,6 +400,48 @@ mod tests {
         assert_eq!(human_size(11), "11 bytes");
         assert_eq!(human_size(1_500), "2 KB");
         assert_eq!(human_size(88_776_000_000), "88.78 GB");
+    }
+
+    #[test]
+    fn listed_again_and_the_same() {
+        let dir = std::env::temp_dir().join(format!("f2-same-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        std::fs::write(dir.join("b.txt"), "two").unwrap();
+        let list = || {
+            let mut entries = list_dir(&dir).unwrap();
+            sort(&mut entries, SortKey::Name, true, true, &HashMap::new());
+            entries
+        };
+        let mut before = list();
+        let mut changed = |what: &str, show_hidden: bool, same: bool| {
+            let now = list();
+            assert_eq!(shows_same(&now, &before, show_hidden), same, "{what}");
+            before = now;
+        };
+        changed("nothing", true, true);
+        std::fs::write(dir.join(".DS_Store"), "x").unwrap();
+        changed("a hidden one's new", false, true);
+        std::fs::write(dir.join(".DS_Store"), "xyz").unwrap();
+        changed("a hidden one's written to, and they're shown", true, false);
+        // (Come and gone, as apps save.)
+        std::fs::write(dir.join("a.txt.tmp"), "x").unwrap();
+        std::fs::remove_file(dir.join("a.txt.tmp")).unwrap();
+        changed("a file came and went", true, true);
+        std::fs::write(&file, "three").unwrap();
+        changed("its size", false, false);
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(long_ago).unwrap();
+        changed("its date", false, false);
+        crate::macos::set_tags(&file, &["Red".to_string()]).unwrap();
+        changed("its tags", false, false);
+        std::fs::write(dir.join("folder/inside"), "x").unwrap();
+        changed("a folder's date", false, false);
+        std::fs::rename(&file, dir.join("c.txt")).unwrap();
+        changed("its name", false, false);
+        changed("nothing more", false, true);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -386,5 +455,115 @@ mod tests {
         assert_eq!(names(&entries), ["New", "Old", "a.pdf", "b.zip"]);
         sort(&mut entries, SortKey::Name, true, false, &HashMap::new());
         assert_eq!(names(&entries), ["a.pdf", "b.zip", "New", "Old"]);
+    }
+
+    /// `natural_cmp` as it was first written, plainly: a character at a
+    /// time, each run of digits copied out.
+    fn natural_cmp_before(a: &str, b: &str) -> Ordering {
+        let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+        loop {
+            match (a.peek().copied(), b.peek().copied()) {
+                (None, None) => return Ordering::Equal,
+                (None, _) => return Ordering::Less,
+                (_, None) => return Ordering::Greater,
+                (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                    let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                        let mut n = String::new();
+                        while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
+                            n.push(c);
+                            it.next();
+                        }
+                        n
+                    };
+                    let (na, nb) = (take(&mut a), take(&mut b));
+                    let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                    let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                (Some(x), Some(y)) => {
+                    let o = x.to_lowercase().cmp(y.to_lowercase());
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                    a.next();
+                    b.next();
+                }
+            }
+        }
+    }
+
+    /// So many made-up names, of pieces that trip an order up: numbers with
+    /// zeros before them, letters whose lowercase is another length or
+    /// another alphabet's, marks on their own, emoji.
+    fn made_up(n: usize) -> Vec<String> {
+        const PIECES: &[&str] = &[
+            "0", "00", "1", "01", "001", "9", "10", "010", "2", "12", "99999999999999999999", "100000000000000000000", "a", "A", "b", "B", "z", "Z", "ab", "Ab",
+            "file", "File", " ", "-", "_", ".", "(", ")", "é", "É", "e\u{301}", "E\u{301}", "\u{301}", "ð", "Ð", "þ", "Þ", "æ", "Æ", "ß", "ẞ", "ss", "İ", "i\u{307}", "i",
+            "I", "ı", "ſ", "s", "K", "\u{212a}", "k", "Σ", "σ", "ς", "ﬀ", "ff", "한", "글", "日本", "٣", "3", "²", "½", "Ⅷ", "ⅷ", "👋", "👋🏽", "\u{200d}", "~", "[", "`", "@", "{",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |most: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % most as u64) as usize
+        };
+        (0..n).map(|_| (0..next(6)).map(|_| PIECES[next(PIECES.len())]).collect()).collect()
+    }
+
+    #[test]
+    fn the_same_order_as_ever() {
+        let names = made_up(1500);
+        let mut equal = 0;
+        for a in &names {
+            for b in &names {
+                let order = natural_cmp_before(a, b);
+                assert_eq!(natural_cmp(a, b), order, "{a:?} and {b:?}");
+                equal += (order == Ordering::Equal && a != b) as usize;
+            }
+        }
+        assert!(equal > 100, "some differ only in case or zeros: {equal}");
+        assert_eq!(natural_cmp("file2", "file10"), Ordering::Less);
+        assert_eq!(natural_cmp("IMG_009", "img_9"), Ordering::Equal);
+    }
+
+    #[test]
+    fn sorted_as_ever() {
+        // (Those that compare the same stay as they came.)
+        let kinds = ["png", "PNG", "txt", "", "pdf", "zzz"];
+        let entries: Vec<Entry> = made_up(4000)
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let path = format!("/{i}.{}", kinds[i % kinds.len()]);
+                Entry { name: name.into(), path: path.into(), is_dir: i % 7 == 0, size: (i % 5) as u64, mtime: (i % 11) as i64, ..Default::default() }
+            })
+            .collect();
+        let sizes: HashMap<_, _> = entries.iter().step_by(14).map(|e| (e.path.clone(), 3u64)).collect();
+        let size = |e: &Entry| if e.is_dir { sizes.get(&e.path).copied().unwrap_or(0) } else { e.size };
+        for key in [SortKey::Name, SortKey::Modified, SortKey::Size, SortKey::Kind] {
+            for (ascending, folders_on_top) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut before = entries.clone();
+                before.sort_by(|a, b| {
+                    let order = match key {
+                        SortKey::Modified => a.mtime.cmp(&b.mtime),
+                        SortKey::Size => size(a).cmp(&size(b)),
+                        SortKey::Kind => a.kind_label().cmp(&b.kind_label()),
+                        _ => Ordering::Equal,
+                    }
+                    .then_with(|| natural_cmp_before(&a.name, &b.name));
+                    let order = if ascending { order } else { order.reverse() };
+                    if folders_on_top && key == SortKey::Name { b.is_dir.cmp(&a.is_dir).then(order) } else { order }
+                });
+                let mut now = entries.clone();
+                sort(&mut now, key, ascending, folders_on_top, &sizes);
+                assert!(now == before, "{key:?}, ascending: {ascending}, folders on top: {folders_on_top}");
+                // (Sorted already: it stays.)
+                sort(&mut now, key, ascending, folders_on_top, &sizes);
+                assert!(now == before);
+            }
+        }
     }
 }

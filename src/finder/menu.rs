@@ -975,7 +975,7 @@ impl Finder {
             } else if self.expanded.contains(dir) {
                 self.load_children(dir.clone(), cx);
             }
-            self.col_cache.remove(dir);
+            self.refresh_column(dir, cx);
             self.sizes.remove(dir);
         }
     }

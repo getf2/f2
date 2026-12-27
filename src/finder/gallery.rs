@@ -86,8 +86,7 @@ impl Finder {
 
     fn render_strip_cell(&mut self, i: usize, thumb_px: u32, focused: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
-        let selection = self.dragged_selection();
-        let dragged = self.dragged_from(i, &selection, window);
+        let dragged = self.dragged_from(i, window);
         let selected = self.is_chosen(i);
         let entry = &self.rows[i];
         let shown = self.icons.get(entry, thumb_px);

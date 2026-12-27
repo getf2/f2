@@ -1,8 +1,10 @@
 //! Column view (⌘3), as Finder's: a column per folder from where you
 //! started down to the one with the keyboard, then what's in the selected
 //! folder (or a preview of the selected file). → goes into the selected
-//! folder's column, ← back out; clicking any item shows it.
+//! folder's column, ← back out; clicking any item shows it. Only a column's
+//! rows in view are drawn.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,7 +13,7 @@ use gpui::*;
 
 use super::dnd::{Dragged, drop_target};
 use super::items::file_image;
-use super::{Finder, display_name};
+use super::{Finder, View, display_name};
 use crate::listing::{self, Entry};
 use crate::settings::Settings;
 use crate::style::{SEMIBOLD, symbol};
@@ -19,11 +21,10 @@ use crate::style::{SEMIBOLD, symbol};
 const COLUMN_WIDTH: f32 = 230.;
 const ROW: f32 = 22.;
 
-/// One column: a folder and what's in it (the keyboard's column shows the
-/// live rows instead).
+/// One column: a folder (what's in it is in `col_cache`; the keyboard's
+/// column shows the live rows instead).
 struct Col {
     dir: PathBuf,
-    entries: Vec<Entry>,
     /// The item picked in it (on the way to the keyboard's column).
     picked: Option<PathBuf>,
     active: bool,
@@ -79,16 +80,20 @@ impl Finder {
 
     /// A folder's items for a column, sorted as shown; listed off the main
     /// thread the first time (then `None` until they're in).
-    fn column_entries(&mut self, dir: &Path, cx: &mut Context<Self>) -> Option<Vec<Entry>> {
-        if let Some(entries) = self.col_cache.get(dir) {
-            return Some(entries.clone());
+    fn column_entries(&mut self, dir: &Path, cx: &mut Context<Self>) -> Option<&[Entry]> {
+        if !self.col_cache.contains_key(dir) {
+            // (An empty placeholder, so it's asked for once.)
+            self.col_cache.insert(dir.to_path_buf(), Vec::new());
+            self.list_column(dir.to_path_buf(), cx);
+            return None;
         }
-        // (An empty placeholder, so it's asked for once.)
-        self.col_cache.insert(dir.to_path_buf(), Vec::new());
-        let target = dir.to_path_buf();
+        self.col_cache.get(dir).map(Vec::as_slice)
+    }
+
+    fn list_column(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         let (show_hidden, sort, folders_on_top) = (self.show_hidden, self.sort, Settings::get(cx).folders_on_top);
         cx.spawn(async move |this, cx| {
-            let key = target.clone();
+            let target = dir.clone();
             let sizes = Default::default();
             let entries = cx
                 .background_executor()
@@ -100,14 +105,30 @@ impl Finder {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.col_cache.insert(key, entries);
-                this.watch_git(cx);
-                cx.notify();
+                if this.col_cache.get(&dir) != Some(&entries) {
+                    this.col_cache.insert(dir, entries);
+                    this.watch_git(cx);
+                    cx.notify();
+                }
             })
             .ok();
         })
         .detach();
-        None
+    }
+
+    /// Something changed in a folder listed as a column: if it's shown, it's
+    /// listed again (what it had stays till then); else when it next is.
+    pub(super) fn refresh_column(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        if self.view == View::Columns && !self.flat() && dir != self.cwd && self.col_cache.contains_key(dir) && self.column_open(dir) {
+            self.list_column(dir.to_path_buf(), cx);
+        } else {
+            self.col_cache.remove(dir);
+        }
+    }
+
+    /// Where the column of `dir` is scrolled to.
+    pub(super) fn column_scroll(&mut self, dir: &Path) -> UniformListScrollHandle {
+        self.col_scrolls.entry(dir.to_path_buf()).or_default().clone()
     }
 
     pub(super) fn render_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -120,25 +141,28 @@ impl Finder {
         let mut cols = Vec::new();
         for (i, dir) in dirs.iter().enumerate() {
             let active = i + 1 == dirs.len();
-            let entries = if active { Vec::new() } else { self.column_entries(dir, cx).unwrap_or_default() };
+            if !active {
+                self.column_entries(dir, cx);
+            }
             let picked = dirs.get(i + 1).cloned();
-            cols.push(Col { dir: dir.clone(), entries, picked, active });
+            cols.push(Col { dir: dir.clone(), picked, active });
         }
         // Then what's in the selected folder, or the selected file's preview.
         let one = (self.chosen.len() == 1).then(|| self.selected_entry().cloned()).flatten();
-        let next = match &one {
-            Some(e) if e.is_dir && !e.is_bundle() => {
-                let entries = self.column_entries(&e.path, cx).unwrap_or_default();
-                Some(Col { dir: e.path.clone(), entries, picked: None, active: false })
-            }
-            _ => None,
-        };
         let seen = (self.cwd.clone(), one.as_ref().map(|e| e.path.clone()));
-        let mut children: Vec<AnyElement> = cols.into_iter().map(|col| self.render_column(col, window, cx)).collect();
-        match (next, one) {
-            (Some(col), _) => children.push(self.render_column(col, window, cx)),
-            (None, Some(file)) => children.push(self.render_column_preview(&file, window)),
-            _ => {}
+        let mut file = None;
+        match one {
+            Some(e) if e.is_dir && !e.is_bundle() => {
+                self.column_entries(&e.path, cx);
+                cols.push(Col { dir: e.path, picked: None, active: false });
+            }
+            one => file = one,
+        }
+        // (A column that's gone starts at its top when it's back.)
+        self.col_scrolls.retain(|dir, _| cols.iter().any(|col| col.dir == *dir));
+        let mut children: Vec<AnyElement> = cols.into_iter().map(|col| self.render_column(col, cx)).collect();
+        if let Some(file) = file {
+            children.push(self.render_column_preview(&file, window));
         }
         // Bring the last columns into view when moving along.
         if self.col_seen.as_ref() != Some(&seen) {
@@ -157,37 +181,77 @@ impl Finder {
             .into_any_element()
     }
 
-    fn render_column(&mut self, col: Col, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_column(&mut self, col: Col, cx: &mut Context<Self>) -> AnyElement {
+        let palette = self.palette;
+        let n = if col.active { self.rows.len() } else { self.col_cache.get(&col.dir).map_or(0, Vec::len) };
+        let (dir, here, active) = (col.dir.clone(), col.dir.clone(), col.active);
+        let scroll = self.column_scroll(&dir);
+        let rows = match n {
+            0 => div().pt_5().flex().justify_center().text_color(palette.tertiary).text_size(px(12.)).child("Empty").into_any_element(),
+            n => {
+                let id = SharedString::from(format!("rows-{}", dir.display()));
+                let rows = cx.processor(move |this: &mut Finder, range, window, cx| this.render_column_rows(&col, range, window, cx));
+                uniform_list(id, n, rows).track_scroll(&scroll).flex_1().min_h_0().py_1().into_any_element()
+            }
+        };
+        let column = div()
+            .id(SharedString::from(format!("column-{}", dir.display())))
+            // Empty space in another column: that column gets the keyboard,
+            // nothing in it selected (as in Finder).
+            .when(!active, |d| {
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        // (An item in it took the press: leave the flag for
+                        // the space under the columns, which clears it.)
+                        if this.pressed_item {
+                            return;
+                        }
+                        this.pressed_item = true;
+                        window.focus(&this.focus, cx);
+                        this.column_into(here.clone(), None, cx);
+                    }),
+                )
+            })
+            .w(px(COLUMN_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(palette.separator)
+            .role(Role::List)
+            .aria_label(display_name(&dir))
+            .child(rows);
+        // Dropped on a column's empty space: into its folder.
+        drop_target(column, &dir, palette.selection.opacity(0.12), cx).into_any_element()
+    }
+
+    fn render_column_rows(&mut self, col: &Col, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let palette = self.palette;
         let focused = self.focus.is_focused(window);
         let icon_px = (16. * window.scale_factor()).round() as u32;
         let show_all = Settings::get(cx).show_all_extensions;
-        let dir = col.dir.clone();
-        let selection = if col.active { self.dragged_selection() } else { None };
-        let entries: Vec<(Entry, bool)> = if col.active {
-            self.rows.iter().enumerate().map(|(ix, e)| (e.clone(), self.is_chosen(ix))).collect()
-        } else {
-            col.entries.iter().map(|e| (e.clone(), col.picked.as_ref() == Some(&e.path))).collect()
-        };
-        let rows: Vec<AnyElement> = entries
-            .into_iter()
-            .enumerate()
-            .map(|(ix, (entry, on))| {
+        let (dir, active) = (&col.dir, col.active);
+        range
+            .filter_map(|ix| {
+                let entry = if active { self.rows.get(ix) } else { self.col_cache.get(dir).and_then(|list| list.get(ix)) };
+                let entry = entry?.clone();
+                let on = if active { self.is_chosen(ix) } else { col.picked.as_ref() == Some(&entry.path) };
                 let shown = self.icons.get(&entry, icon_px);
-                let (bg, text) = match (on, col.active && focused) {
+                let (bg, text) = match (on, active && focused) {
                     (true, true) => (Some(palette.selection), palette.selected_text),
                     (true, false) => (Some(palette.selection_inactive), palette.label),
                     _ => (None, palette.label),
                 };
                 let folder = entry.is_dir && !entry.is_bundle();
                 let (path, dir) = (entry.path.clone(), dir.clone());
-                let active = col.active;
                 // (The keyboard's column lists the rows, in order.)
                 let row_ix = active.then_some(ix);
                 // Its items drag the selection, as in the list; the others
                 // just themselves.
                 let dragged = match row_ix {
-                    Some(ix) => self.dragged_from(ix, &selection, window),
+                    Some(ix) => self.dragged_from(ix, window),
                     None => Dragged {
                         paths: Arc::new([entry.path.clone()]),
                         icon: shown.as_ref().map(|s| s.image.clone()),
@@ -204,7 +268,6 @@ impl Finder {
                 let row = div()
                     .id(SharedString::from(format!("col-{}-{ix}", dir.display())))
                     .h(px(ROW))
-                    .mx_1()
                     .px_2()
                     .flex()
                     .items_center()
@@ -249,43 +312,10 @@ impl Finder {
                     .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                     .external_drag_payload(super::dnd::files_for_other_apps);
                 let dim = if entry.hidden || super::transfer::is_cut(&entry.path) { 0.5 } else { 1. };
-                if folder { self.item_motion(&target, dim, drop_target(row, &target, palette.selection.opacity(0.35), cx)) } else { self.item_motion(&target, dim, row) }
+                let row = if folder { self.item_motion(&target, dim, drop_target(row, &target, palette.selection.opacity(0.35), cx)) } else { self.item_motion(&target, dim, row) };
+                Some(div().w_full().px_1().child(row).into_any_element())
             })
-            .collect();
-        let empty = rows.is_empty();
-        let (here, active) = (col.dir.clone(), col.active);
-        let column = div()
-            .id(SharedString::from(format!("column-{}", col.dir.display())))
-            // Empty space in another column: that column gets the keyboard,
-            // nothing in it selected (as in Finder).
-            .when(!active, |d| {
-                d.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        // (An item in it took the press: leave the flag for
-                        // the space under the columns, which clears it.)
-                        if this.pressed_item {
-                            return;
-                        }
-                        this.pressed_item = true;
-                        window.focus(&this.focus, cx);
-                        this.column_into(here.clone(), None, cx);
-                    }),
-                )
-            })
-            .w(px(COLUMN_WIDTH))
-            .flex_shrink_0()
-            .h_full()
-            .py_1()
-            .border_r_1()
-            .border_color(palette.separator)
-            .overflow_y_scroll()
-            .role(Role::List)
-            .aria_label(display_name(&col.dir))
-            .children(rows)
-            .when(empty, |d| d.child(div().pt_4().flex().justify_center().text_color(palette.tertiary).text_size(px(12.)).child("Empty")));
-        // Dropped on a column's empty space: into its folder.
-        drop_target(column, &col.dir, palette.selection.opacity(0.12), cx).into_any_element()
+            .collect()
     }
 
     /// The last column when a file is selected: Finder's preview of it.

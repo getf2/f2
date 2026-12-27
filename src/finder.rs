@@ -226,6 +226,8 @@ pub struct Finder {
     col_base: PathBuf,
     col_cache: HashMap<PathBuf, Vec<Entry>>,
     col_scroll: ScrollHandle,
+    /// Where each column shown is scrolled to.
+    col_scrolls: HashMap<PathBuf, UniformListScrollHandle>,
     /// Gallery view's strip of thumbnails, and the item it last brought
     /// into view.
     gallery_scroll: ScrollHandle,
@@ -237,6 +239,8 @@ pub struct Finder {
     /// Git's status of what's shown, by path (see `watch_git`).
     git_marks: HashMap<PathBuf, u8>,
     git_task: Task<()>,
+    /// What a drag of the selection carries, as of this draw.
+    drag_all: Option<Arc<[PathBuf]>>,
     /// The folders drawn in the last frame (rows, icons, columns): the
     /// repos among them are the ones whose status is read (`watch_git`).
     on_screen: Vec<PathBuf>,
@@ -290,8 +294,13 @@ pub struct Finder {
     notice_task: Task<()>,
     timing: SharedString,
     title_dirty: bool,
-    /// Whether it's the tab shown in its pane (see `set_shown`).
+    /// Whether it's the tab shown in its pane (see `set_shown`), and its
+    /// window in sight (not behind others, nor on another Space).
     shown: bool,
+    in_sight: bool,
+    /// The folder was asked to be listed again, not just written to: it's
+    /// shown again whether it changed or not (see `load`).
+    must_show: bool,
     /// Being told of changes on disk (see `watch_disk`).
     listening: Option<crate::search::Listening>,
     /// A server being connected to, shown meanwhile (see `servers`).
@@ -341,6 +350,11 @@ impl Finder {
                 this.palette = Palette::for_window(window);
                 Theme::sync_system_appearance(Some(window), cx);
                 cx.notify();
+            }),
+            // (Out of sight, git isn't asked: see `watch_git`.)
+            cx.observe_window_visibility(window, |this, visibility, _, cx| {
+                this.in_sight = visibility.is_visible();
+                this.watch_git(cx);
             }),
             // Settings changed (in another window): show them. (They change
             // all the time, as folders are visited: the sidebar and the rows
@@ -430,6 +444,7 @@ impl Finder {
             columns: 1,
             col_cache: HashMap::new(),
             col_scroll: ScrollHandle::new(),
+            col_scrolls: HashMap::new(),
             gallery_scroll: ScrollHandle::new(),
             gallery_shown: None,
             col_seen: None,
@@ -437,6 +452,7 @@ impl Finder {
             resize_pending: HashSet::new(),
             git_marks: HashMap::new(),
             git_task: Task::ready(()),
+            drag_all: None,
             on_screen: Vec::new(),
             sizing: Arc::new(AtomicBool::new(false)),
             overlay: None,
@@ -469,6 +485,8 @@ impl Finder {
             timing: "".into(),
             title_dirty: true,
             shown: true,
+            in_sight: true,
+            must_show: false,
             listening: None,
             connecting: None,
             next_connect: 0,
@@ -523,6 +541,7 @@ impl Finder {
             images.extend(self.peeks.take_all());
         }
         icons::free(images, cx);
+        self.watch_git(cx);
     }
 
     /// The folder shown.
@@ -805,6 +824,13 @@ impl Finder {
 
     /// List `cwd` off the main thread, then select `select` if it's there.
     fn load(&mut self, select: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.must_show = true;
+        self.list(select, cx);
+    }
+
+    /// List the folder, off the main thread, and show it: unless it was only
+    /// written to (`must_show` not set), and what's shown of it is as it was.
+    fn list(&mut self, select: Option<PathBuf>, cx: &mut Context<Self>) {
         let dir = self.cwd.clone();
         self.title_dirty = true;
         if self.listed.as_ref() != Some(&dir) {
@@ -828,21 +854,31 @@ impl Finder {
             }
         }
         let opened = self.wants_opened(cx);
+        let sort = self.sorting(cx);
         self.list_task = cx.spawn(async move |this, cx| {
             let listed = dir.clone();
             let (result, available, elapsed) = cx
                 .background_executor()
                 .spawn(async move {
                     let started = Instant::now();
-                    let result = if opened { listing::list_dir_opened(&dir) } else { listing::list_dir(&dir) };
+                    let mut result = if opened { listing::list_dir_opened(&dir) } else { listing::list_dir(&dir) };
                     let elapsed = started.elapsed();
                     let available = if crate::remote::is_remote(&dir) { None } else { macos::available_bytes(&dir) };
+                    if let Ok(entries) = &mut result {
+                        sort(entries);
+                    }
                     (result, available, elapsed)
                 })
                 .await;
             this.update(cx, |this, cx| {
                 let fresh = this.listed.as_ref() != Some(&listed);
                 this.listed = Some(listed);
+                // (With no rows, what's said there may change.)
+                let must_show = std::mem::take(&mut this.must_show) || fresh || this.error.is_some() || !this.pending_select.is_empty() || this.rows.is_empty();
+                let result = match result {
+                    Ok(entries) if !must_show && listing::shows_same(&entries, &this.listing, this.show_hidden) => return this.listed_same(entries, available, cx),
+                    result => result,
+                };
                 this.available = available;
                 match result {
                     Ok(entries) => {
@@ -878,6 +914,28 @@ impl Finder {
         });
     }
 
+    /// Listed again, and its rows stay as they are: just what the status bar
+    /// says of it is seen to, and git's badges (a hidden one may be `.git`).
+    fn listed_same(&mut self, entries: Vec<Entry>, available: Option<u64>, cx: &mut Context<Self>) {
+        let says = |bytes: Option<u64>| bytes.map(listing::human_size);
+        if entries.len() != self.listing.len() || says(available) != says(self.available) {
+            cx.notify();
+        }
+        self.available = available;
+        if entries != self.listing {
+            self.listing = entries;
+            self.watch_git(cx);
+        }
+    }
+
+    /// How the rows are sorted now, to do off the main thread: once they
+    /// are, sorting them again to show them is next to nothing.
+    fn sorting(&self, cx: &App) -> impl FnOnce(&mut [Entry]) + Send + use<> {
+        let ((key, ascending), folders_on_top) = (self.sort, Settings::get(cx).folders_on_top);
+        let sizes = if key == SortKey::Size { self.sizes.clone() } else { HashMap::new() };
+        move |entries| listing::sort(entries, key, ascending, folders_on_top, &sizes)
+    }
+
     /// Lay out `listing` as rows. What waits to be selected becomes the
     /// selection once it's here; else what's selected stays (what's still
     /// here of it), with the keyboard on `select`.
@@ -901,7 +959,8 @@ impl Finder {
     /// After the rows changed: select what waited for it (then true), or
     /// keep what's still there.
     fn keep_selection(&mut self, select: Option<&Path>) -> bool {
-        let present: HashSet<&PathBuf> = self.rows.iter().map(|e| &e.path).collect();
+        let any = !self.pending_select.is_empty() || !self.chosen.is_empty();
+        let present: HashSet<&PathBuf> = self.rows.iter().filter(|_| any).map(|e| &e.path).collect();
         let pending: Vec<PathBuf> = self.pending_select.iter().filter(|p| present.contains(p)).cloned().collect();
         if let Some(first) = pending.first() {
             self.selected = self.rows.iter().position(|e| e.path == *first);
@@ -1047,12 +1106,24 @@ impl Finder {
     }
 
     fn load_children(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let sort = self.sorting(cx);
         cx.spawn(async move |this, cx| {
             let target = dir.clone();
-            let entries = cx.background_executor().spawn(async move { listing::list_dir(&target) }).await;
+            let entries = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut entries = listing::list_dir(&target).unwrap_or_default();
+                    sort(&mut entries);
+                    entries
+                })
+                .await;
             this.update(cx, |this, cx| {
+                // (Written to, and as it was: nothing to do.)
+                if this.children.get(&dir) == Some(&entries) && this.pending_select.is_empty() {
+                    return;
+                }
                 if this.expanded.contains(&dir) {
-                    this.children.insert(dir, entries.unwrap_or_default());
+                    this.children.insert(dir, entries);
                     this.refresh_in_place(cx);
                     this.watch_git(cx);
                     if Settings::get(cx).calculate_sizes {
@@ -1074,14 +1145,17 @@ impl Finder {
 
     /// Git badges for what's shown, if it's in a repo or holds some: their
     /// status read in the background (only these repos'), then kept up as
-    /// it changes.
+    /// it changes, while they can be seen (its tab the one shown, its window
+    /// in sight). Till then the badges stay as they were, and they're read
+    /// again at once.
     fn watch_git(&mut self, cx: &mut Context<Self>) {
-        if crate::remote::is_remote(&self.cwd) {
+        let Some(search) = self.search.clone() else { return };
+        if self.flat() || self.virtual_folder.is_some() || crate::remote::is_remote(&self.cwd) {
+            self.git_marks.clear();
+            self.git_task = Task::ready(());
             return;
         }
-        let Some(search) = self.search.clone() else { return };
-        if self.flat() || self.virtual_folder.is_some() {
-            self.git_marks.clear();
+        if !self.shown || !self.in_sight {
             self.git_task = Task::ready(());
             return;
         }
@@ -1534,9 +1608,13 @@ impl Finder {
 
     /// Scroll so the item at `ix` shows (in icon view, its row; grouped,
     /// its line).
-    fn scroll_to(&self, ix: usize, strategy: ScrollStrategy) {
+    fn scroll_to(&mut self, ix: usize, strategy: ScrollStrategy) {
         if self.free_layout_on() {
             return self.scroll_free_to(ix);
+        }
+        // (Column view: in the keyboard's column.)
+        if self.view == View::Columns && !self.flat() {
+            return self.column_scroll(&self.cwd.clone()).scroll_to_item(ix, strategy);
         }
         let item = match self.view {
             View::Icons => self.grid_row_of.get(ix).copied().unwrap_or(ix / self.columns.max(1)),
@@ -1554,6 +1632,7 @@ impl Finder {
         }
         self.view = view;
         self.col_base = self.cwd.clone();
+        self.col_scrolls.clear();
         self.icons.forget_queued();
         self.save_folder_view(cx);
         // Icon view and columns show only the folder's own items.
@@ -1744,7 +1823,7 @@ impl Finder {
                     }
                     if touched(&this.cwd) {
                         let keep = this.selected_entry().map(|e| e.path.clone());
-                        this.load(keep, cx);
+                        this.list(keep, cx);
                     }
                     let stale: Vec<PathBuf> = this.expanded.iter().filter(|d| touched(d)).cloned().collect();
                     for dir in stale {
@@ -1752,7 +1831,7 @@ impl Finder {
                     }
                     let stale_columns: Vec<PathBuf> = this.col_cache.keys().filter(|d| touched(d)).cloned().collect();
                     for dir in stale_columns {
-                        this.col_cache.remove(&dir);
+                        this.refresh_column(&dir, cx);
                     }
                     // Sizes of folders something changed in: again now if
                     // shown, else when they next are.

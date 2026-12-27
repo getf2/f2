@@ -156,16 +156,16 @@ impl Finder {
     }
 
     /// What all the selected items' drags carry (when several are
-    /// selected): worked out once per frame, not per item.
+    /// selected): worked out once a draw, not for each item drawn.
     pub(super) fn dragged_selection(&self) -> Option<Arc<[PathBuf]>> {
         (self.chosen.len() > 1).then(|| self.selection_paths().into())
     }
 
     /// The payload of a drag starting at `ix`: the whole selection if it's
     /// in it, else just that item.
-    pub(super) fn dragged_from(&mut self, ix: usize, selection: &Option<Arc<[PathBuf]>>, window: &Window) -> Dragged {
+    pub(super) fn dragged_from(&mut self, ix: usize, window: &Window) -> Dragged {
         let entry = self.rows[ix].clone();
-        let paths = match selection {
+        let paths = match &self.drag_all {
             Some(all) if self.chosen.contains(&entry.path) => all.clone(),
             _ => Arc::new([entry.path.clone()]),
         };

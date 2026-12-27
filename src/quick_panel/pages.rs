@@ -630,13 +630,15 @@ impl QuickPanel {
             if extensions::is_image(name) {
                 let file = if name.starts_with(['/', '~']) { Some(crate::finder::expand(name)).filter(|p| p.is_file()) } else { ext.file(name) };
                 if let Some(file) = file {
-                    return img(file).size(px(ICON)).rounded(px(4.)).object_fit(ObjectFit::Contain).into_any_element();
+                    return img(file).image_cache(&self.images).size(px(ICON)).rounded(px(4.)).object_fit(ObjectFit::Contain).into_any_element();
                 }
             } else if name.chars().next().is_some_and(|c| !c.is_ascii()) {
                 return div().text_size(px(16.)).child(name.to_string()).into_any_element();
             }
         }
         match ext.icon(name, tint) {
+            // (Its own icon, one an extension: in GPUI's cache, so it's there
+            // as the panel comes up.)
             Icon::Image(file) => img(file).size(px(ICON)).rounded(px(4.)).object_fit(ObjectFit::Contain).into_any_element(),
             Icon::Tile(symbol, color) => Self::tile(symbol, color, window),
             Icon::Of(_) => div().size(px(ICON)).into_any_element(),

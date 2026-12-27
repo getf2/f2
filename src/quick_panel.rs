@@ -275,8 +275,17 @@ impl Global for PanelIcons {}
 /// What the panel's icons may hold in memory (apps' icons, a few previews).
 const ICONS_KEPT: usize = 32 << 20;
 
+/// How many of the pictures shown beside the list stay in memory while it's
+/// gone through: whole, a 5K screenshot takes 59 MB.
+const PICTURES_KEPT: usize = 4;
+
 /// Shown once the list is in, or after this, whichever is first.
 const REVEAL_BY: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// How long what takes a while is given before the rest is shown without
+/// it: only for what's kept, which is back by then, not to be shown as
+/// waiting first.
+const SOON: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Where the panel was dragged to (see `macos::panel_drag`), for Settings
 /// to keep: from AppKit, then on the main thread.
@@ -354,7 +363,15 @@ pub fn init(cx: &mut App) {
     // the rest (the apps' names are read then, a quarter of a second).
     cx.spawn(async move |cx| {
         cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
-        let Some((search, extra)) = cx.update(|cx| Some((cx.global::<crate::browser::Shared>().search.clone()?, extra(cx, None, None)))) else { return };
+        let Some((search, extra)) = cx.update(|cx| {
+            // (The languages, looked up here first as the panel does: known
+            // only in part, the apps' names were all read again as it first
+            // came up.)
+            macos::mac_languages();
+            Some((cx.global::<crate::browser::Shared>().search.clone()?, extra(cx, None, None)))
+        }) else {
+            return;
+        };
         let found = cx.background_executor().spawn(async move { (results("", Mode::Search, &search, extra), running()) }).await;
         if let (Ok((items, sections)), running) = found {
             cx.update(|cx| {
@@ -742,7 +759,7 @@ fn open(origin: Option<(AnyWindowHandle, WeakEntity<Finder>)>, mode: Mode, cx: &
 }
 
 /// A light running along the search field's lower edge, again and
-/// again: something's on its way from the internet.
+/// again: something's on its way.
 fn loading_light(color: Hsla) -> impl IntoElement {
     let half = |from: f32, to: f32| div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(color.opacity(from), 0.), linear_color_stop(color.opacity(to), 1.)));
     div().absolute().left_0().right_0().bottom(px(-1.)).h(px(2.)).overflow_hidden().child(
@@ -778,15 +795,16 @@ enum Item {
     /// to be typed. Not picked (Return's the next row's): it says the
     /// answer's coming.
     Unfinished { typed: String, wanted: String, kind: String, icon: (&'static str, u32) },
-    /// An answer still on its way from the internet (a price, the air):
-    /// what's asked, shown waiting; `QuickPanel::find` puts its rows in
-    /// its place.
+    /// An answer still on its way (a price, what's due in Reminders):
+    /// what's asked, shown waiting, in the room its rows will take;
+    /// `QuickPanel::find` puts them in its place.
     Waiting { asked: String, kind: &'static str, icon: (&'static str, u32), fetch: Fetch },
     /// An extension's row (see `pages`).
     Ext(std::sync::Arc<pages::ExtRow>),
 }
 
-/// What a waiting row's waiting for.
+/// What a waiting row's waiting for: the internet, or something here that
+/// can take its time (each by itself, so none holds up the rest).
 #[derive(Clone)]
 enum Fetch {
     /// A price: what's asked, in what, and what was typed.
@@ -801,10 +819,40 @@ enum Fetch {
     Online,
     /// What's playing, in Music or Spotify.
     NowPlaying,
+    /// What's due in Reminders; what's on in Calendar.
+    Todo,
+    Agenda,
+    /// The Bluetooth devices' batteries (of those called this, if any was),
+    /// and whether they'd be the only ones shown.
+    Batteries(Option<String>, bool),
+    /// Earbuds and headphones to play sound on, and devices to connect (or
+    /// disconnect) by name.
+    Earbuds(String),
+    Connect(bool, String),
+    /// A conversion, with no exchange rates yet: what was typed.
+    Currency(String),
+    AboutMac,
+    /// Wi-Fi networks, for their passwords.
+    Networks,
 }
 
 impl Fetch {
-    /// Its rows. (Waits on the network: not on the main thread.)
+    /// How many rows it'll most likely be: the room kept for them, so what's
+    /// below stays where it is when they come.
+    fn room(&self) -> usize {
+        match self {
+            Fetch::PublicIp | Fetch::Batteries(..) | Fetch::Earbuds(_) | Fetch::Connect(..) | Fetch::Currency(_) => 1,
+            Fetch::Price(..) | Fetch::Air(_) => 2,
+            Fetch::Agenda | Fetch::AboutMac | Fetch::Networks => 3,
+            Fetch::Todo => 4,
+            Fetch::NowPlaying => 5,
+            Fetch::Holidays(_) | Fetch::Online => 6,
+            Fetch::Busy => 7,
+        }
+    }
+
+    /// Its rows; none, if there turns out to be nothing to show. (Waits for
+    /// them: not on the main thread.)
     fn rows(&self) -> Vec<Item> {
         match self {
             Fetch::Price(ask, wanted, q) => price_rows(ask, *wanted, q),
@@ -817,26 +865,48 @@ impl Fetch {
             Fetch::Busy => busy_rows(),
             Fetch::Online => online_rows(),
             Fetch::NowPlaying => now_playing_rows(),
+            Fetch::Todo => todo_rows(),
+            Fetch::Agenda => agenda(),
+            Fetch::Batteries(of, alone) => battery_rows(of.as_deref(), *alone),
+            Fetch::Earbuds(q) => output_rows(q),
+            Fetch::Connect(connect, name) => connect_rows(*connect, name),
+            Fetch::Currency(q) => crate::currency::answer(q).map(currency_row).into_iter().collect(),
+            Fetch::AboutMac => about_rows(),
+            Fetch::Networks => wifi_rows(),
         }
     }
 }
 
-/// The rows fetched (by their waiting rows' places) in those places; the
-/// sections after moved down to fit.
-fn fill(items: &mut Vec<Item>, sections: &mut [(usize, SharedString)], fetched: Vec<(usize, Vec<Item>)>) {
-    // (Last first: the places before stay put.)
-    for (at, rows) in fetched.into_iter().rev() {
-        if at >= items.len() || rows.is_empty() {
-            continue;
-        }
-        let more = rows.len() - 1;
-        items.splice(at..at + 1, rows);
-        for (start, _) in sections.iter_mut() {
-            if *start > at {
-                *start += more;
-            }
-        }
+/// Where the row at `i` is, once the waiting one at `at` has become `rows`
+/// rows.
+fn moved(i: usize, at: usize, rows: usize) -> usize {
+    if i > at { i + rows - 1 } else { i }
+}
+
+/// `rows` in the place of the waiting row at `at` (none: it's gone, and its
+/// section, if there's nothing else in it), the sections after moved to fit.
+fn fill(items: &mut Vec<Item>, sections: &mut Vec<(usize, SharedString)>, at: usize, rows: Vec<Item>) {
+    let n = rows.len();
+    items.splice(at..at + 1, rows);
+    for (start, _) in sections.iter_mut() {
+        *start = moved(*start, at, n);
     }
+    let starts: Vec<usize> = sections.iter().map(|(start, _)| *start).chain([items.len()]).collect();
+    let mut i = 0;
+    sections.retain(|_| {
+        i += 1;
+        starts[i - 1] < starts[i]
+    });
+}
+
+/// The place of the `n`th of the waiting rows (`places`: all of theirs),
+/// now become `rows` rows; the others' places as they are after.
+fn take_place(places: &mut [usize], n: usize, rows: usize) -> usize {
+    let at = places[n];
+    for place in places {
+        *place = moved(*place, at, rows);
+    }
+    at
 }
 
 /// The waiting rows' places, and what they wait for.
@@ -1000,7 +1070,8 @@ impl Card {
 }
 
 /// A line of the list: a section's heading, a result (by its index), a
-/// card (by its index, and its height), or a row of emoji (from, to).
+/// card or an answer on its way (by its index, and its height), or a row of
+/// emoji (from, to).
 #[derive(Clone)]
 enum Line {
     Heading(SharedString),
@@ -1026,6 +1097,37 @@ impl Line {
             Line::Heading(_) => false,
         }
     }
+}
+
+/// The lines `items` make, under their sections' headings: a line each
+/// (emoji: in rows).
+fn lines(items: &[Item], sections: &[(usize, SharedString)]) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut starts = sections.to_vec();
+    if starts.first().is_none_or(|(at, _)| *at > 0) && !items.is_empty() {
+        starts.insert(0, (0, "".into()));
+    }
+    for (n, (from, title)) in starts.iter().enumerate() {
+        let from = *from;
+        let to = starts.get(n + 1).map_or(items.len(), |s| s.0);
+        if !title.is_empty() {
+            lines.push(Line::Heading(title.clone()));
+        }
+        if matches!(items.get(from), Some(Item::Emoji(_))) {
+            let mut at = from;
+            while at < to {
+                lines.push(Line::Cells(at, (at + COLUMNS).min(to)));
+                at += COLUMNS;
+            }
+        } else {
+            lines.extend((from..to).map(|i| match &items[i] {
+                Item::Card(card) => Line::Card(i, card.height()),
+                Item::Waiting { fetch, .. } => Line::Card(i, fetch.room() as f32 * ROW),
+                _ => Line::Item(i),
+            }));
+        }
+    }
+    lines
 }
 
 /// What ⌘K offers for a result.
@@ -1778,6 +1880,87 @@ fn agenda() -> Vec<Item> {
     }
 }
 
+/// The Bluetooth devices' batteries (of those called `of`, if any was
+/// asked for); if there are none, and they're the only ones (`alone`), that.
+fn battery_rows(of: Option<&str>, alone: bool) -> Vec<Item> {
+    let mut rows = Vec::new();
+    for device in crate::devices::paired() {
+        if device.connected && !device.batteries.is_empty() && of.is_none_or(|w| commands::matches(&device.name, &device.words(), w).is_some_and(|s| s >= 60.)) {
+            rows.push(row(device.name.clone(), device.charge(), "Battery", (device.symbol(), commands::BLUETOOTH), commands::Run::Settings("com.apple.BluetoothSettings")));
+        }
+    }
+    if rows.is_empty() && alone {
+        rows.push(row("No Batteries to Show".into(), "Bluetooth devices show theirs once they're connected".into(), "Battery", ("battery.0percent", commands::BATTERY), commands::Run::Settings("com.apple.BluetoothSettings")));
+    }
+    rows
+}
+
+/// The sound outputs asked for, to play on.
+fn output_rows(q: &str) -> Vec<Item> {
+    crate::devices::outputs_for(q)
+        .into_iter()
+        .map(|(output, symbol, what)| {
+            let about = if output.used { format!("{what} · playing now") } else { what.to_string() };
+            row(format!("Play Sound on {}", output.name), about, "Sound Output", (symbol, commands::MUSIC), commands::Run::Output { id: output.id, name: output.name })
+        })
+        .collect()
+}
+
+/// The Bluetooth devices called `name` (all, for none) to connect, or
+/// disconnect.
+fn connect_rows(connect: bool, name: &str) -> Vec<Item> {
+    crate::devices::to_connect(connect, name)
+        .into_iter()
+        .map(|d| {
+            let about = if d.batteries.is_empty() { d.kind.clone() } else { d.charge() };
+            let title = format!("{} {}", if connect { "Connect" } else { "Disconnect" }, d.name);
+            row(title, about, "Bluetooth", (d.symbol(), commands::BLUETOOTH), commands::Run::Connect { address: d.address, name: d.name, connect })
+        })
+        .collect()
+}
+
+fn currency_row(answer: crate::currency::Answer) -> Item {
+    Item::Answer { shown: answer.shown, copied: answer.copied, sum: answer.about, kind: "Calculator", icon: CALCULATOR_ICON }
+}
+
+/// What this Mac is.
+fn about_rows() -> Vec<Item> {
+    let a = crate::this_mac::about();
+    let version = macos::os_version().replace("Version ", "macOS ");
+    let summary = [a.chip.as_str(), a.memory.as_str(), version.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    let mut rows = vec![Item::Answer { shown: a.model.clone(), copied: format!("{} ({}) · {summary} · Serial {}", a.model, a.identifier, a.serial), sum: summary, kind: "This Mac", icon: ("laptopcomputer", commands::SYSTEM) }];
+    if !a.serial.is_empty() {
+        rows.push(Item::Answer { shown: a.serial.clone(), copied: a.serial.clone(), sum: format!("Serial number · {}", a.identifier), kind: "Serial", icon: ("number", commands::SYSTEM) });
+    }
+    rows.push(row("About This Mac".into(), "In System Settings".into(), "System Settings", ("info.circle.fill", commands::SYSTEM), commands::Run::Settings("com.apple.SystemProfiler.AboutExtension")));
+    rows
+}
+
+/// The Wi-Fi networks, each with its password's card, or the way to look it
+/// up.
+fn wifi_rows() -> Vec<Item> {
+    let wifi = ("wifi", commands::NETWORK);
+    let (current, before) = crate::net::networks(5);
+    let show = |network: &str, about: &str| match crate::net::known_password(network) {
+        Some(password) => wifi_card(network, &password),
+        None => row(format!("Show Password for “{network}”"), about.into(), "Wi-Fi", wifi, commands::Run::WifiPassword(network.into())),
+    };
+    let mut rows = Vec::new();
+    match &current {
+        Some(network) => rows.push(show(network, "Connected now · macOS asks for your Mac's password")),
+        None if macos::location_access().is_none() => rows.push(row(
+            "Find the Network You're On".into(),
+            "macOS asks to allow Location: it's how apps are told the Wi-Fi's name".into(),
+            "Wi-Fi",
+            ("location.fill", commands::NETWORK),
+            commands::Run::LocationAccess,
+        )),
+        None => {}
+    }
+    rows.extend(before.iter().map(|network| show(network, "Joined before · macOS asks for your Mac's password")));
+    rows
+}
+
 /// The sound's and the screen's rows, for what's asked.
 fn sound_rows(ask: crate::media::Ask) -> Vec<Item> {
     use crate::media::{Ask, Level, percent, target};
@@ -1976,8 +2159,10 @@ fn results(text: &str, mode: Mode, search: &crate::search::Search, extra: Extra)
         section(&mut items, "Date", vec![Item::Answer { shown: answer.shown, copied: answer.copied, sum: answer.about, kind: "Date", icon: ("calendar", commands::CALENDAR) }]);
     } else if let Some((shown, copied)) = crate::calc::answer(q) {
         section(&mut items, "Calculator", vec![Item::Answer { shown, copied, sum: q.to_string(), kind: sum.1, icon: sum.0 }]);
+    } else if crate::currency::waits(q) {
+        section(&mut items, "Currency", vec![Item::Waiting { asked: "Today's exchange rates".into(), kind: sum.1, icon: sum.0, fetch: Fetch::Currency(q.to_string()) }]);
     } else if let Some(answer) = crate::currency::answer(q) {
-        section(&mut items, "Currency", vec![Item::Answer { shown: answer.shown, copied: answer.copied, sum: answer.about, kind: sum.1, icon: sum.0 }]);
+        section(&mut items, "Currency", vec![currency_row(answer)]);
     }
     // A color, written as one ("#ff8800", "rgb(…)", "color tomato"): to
     // copy each way it's written (Colors' own row).
@@ -2026,7 +2211,7 @@ fn results(text: &str, mode: Mode, search: &crate::search::Search, extra: Extra)
     }
     // What's due, to check off.
     if crate::reminders::todo_asked(q) {
-        section(&mut items, "To-Do", todo_rows());
+        section(&mut items, "To-Do", vec![Item::Waiting { asked: "What's due".into(), kind: "Reminders", icon: ("checklist", commands::REMINDERS), fetch: Fetch::Todo }]);
     }
     if let Some(reminder) = crate::reminders::parse(q).filter(|_| breaks.is_none()) {
         let when = reminder.due.as_ref().map_or_else(|| "No date".to_string(), crate::reminders::when);
@@ -2185,36 +2370,20 @@ fn results(text: &str, mode: Mode, search: &crate::search::Search, extra: Extra)
         if mac && let Some((percent, about, symbol)) = crate::devices::mac_battery() {
             rows.push(row(format!("This Mac: {percent}"), about, "Battery", (symbol, commands::BATTERY), commands::Run::Settings("com.apple.Battery-Settings.extension")));
         }
-        for device in crate::devices::paired() {
-            if device.connected && !device.batteries.is_empty() && of.is_none_or(|w| commands::matches(&device.name, &device.words(), w).is_some_and(|s| s >= 60.)) {
-                rows.push(row(device.name.clone(), device.charge(), "Battery", (device.symbol(), commands::BLUETOOTH), commands::Run::Settings("com.apple.BluetoothSettings")));
-            }
-        }
-        if rows.is_empty() {
-            rows.push(row("No Batteries to Show".into(), "Bluetooth devices show theirs once they're connected".into(), "Battery", ("battery.0percent", commands::BATTERY), commands::Run::Settings("com.apple.BluetoothSettings")));
-        }
+        let fetch = Fetch::Batteries(of.map(str::to_string), rows.is_empty());
+        rows.push(Item::Waiting { asked: "Your Bluetooth devices".into(), kind: "Battery", icon: ("dot.radiowaves.left.and.right", commands::BLUETOOTH), fetch });
         section(&mut items, "Battery", rows);
     }
     // Where the sound goes.
-    let outputs: Vec<Item> = crate::devices::outputs_for(q)
-        .into_iter()
-        .map(|(output, symbol, what)| {
-            let about = if output.used { format!("{what} · playing now") } else { what.to_string() };
-            row(format!("Play Sound on {}", output.name), about, "Sound Output", (symbol, commands::MUSIC), commands::Run::Output { id: output.id, name: output.name })
-        })
-        .collect();
+    let outputs = if crate::devices::earbuds_here(q) {
+        vec![Item::Waiting { asked: "Your Bluetooth devices".into(), kind: "Sound Output", icon: ("headphones", commands::MUSIC), fetch: Fetch::Earbuds(q.to_string()) }]
+    } else {
+        output_rows(q)
+    };
     section(&mut items, "Sound Output", outputs);
     // Bluetooth devices to connect, or disconnect.
-    if let Some((connect, devices)) = crate::devices::to_connect(q) {
-        let rows: Vec<Item> = devices
-            .into_iter()
-            .map(|d| {
-                let about = if d.batteries.is_empty() { d.kind.clone() } else { d.charge() };
-                let title = format!("{} {}", if connect { "Connect" } else { "Disconnect" }, d.name);
-                row(title, about, "Bluetooth", (d.symbol(), commands::BLUETOOTH), commands::Run::Connect { address: d.address, name: d.name, connect })
-            })
-            .collect();
-        section(&mut items, "Bluetooth", rows);
+    if let Some((connect, name)) = crate::devices::connect_asked(q) {
+        section(&mut items, "Bluetooth", vec![Item::Waiting { asked: "Your Bluetooth devices".into(), kind: "Bluetooth", icon: ("dot.radiowaves.left.and.right", commands::BLUETOOTH), fetch: Fetch::Connect(connect, name) }]);
     }
     // A note, into Notes.
     if let Some(text) = crate::notes::asked(q) {
@@ -2252,26 +2421,7 @@ fn results(text: &str, mode: Mode, search: &crate::search::Search, extra: Extra)
     }
     // A Wi-Fi network's password, and the code to join by.
     if crate::net::wifi_asked(q) {
-        let wifi = ("wifi", commands::NETWORK);
-        let (current, before) = crate::net::networks(5);
-        let show = |network: &str, about: &str| match crate::net::known_password(network) {
-            Some(password) => wifi_card(network, &password),
-            None => row(format!("Show Password for “{network}”"), about.into(), "Wi-Fi", wifi, commands::Run::WifiPassword(network.into())),
-        };
-        let mut rows = Vec::new();
-        match &current {
-            Some(network) => rows.push(show(network, "Connected now · macOS asks for your Mac's password")),
-            None if macos::location_access().is_none() => rows.push(row(
-                "Find the Network You're On".into(),
-                "macOS asks to allow Location: it's how apps are told the Wi-Fi's name".into(),
-                "Wi-Fi",
-                ("location.fill", commands::NETWORK),
-                commands::Run::LocationAccess,
-            )),
-            None => {}
-        }
-        rows.extend(before.iter().map(|network| show(network, "Joined before · macOS asks for your Mac's password")));
-        section(&mut items, "Wi-Fi", rows);
+        section(&mut items, "Wi-Fi", vec![Item::Waiting { asked: "The networks you've joined".into(), kind: "Wi-Fi", icon: ("wifi", commands::NETWORK), fetch: Fetch::Networks }]);
     }
     // Spelling, and synonyms.
     if let Some(word) = crate::words::spelling_asked(q) {
@@ -2370,7 +2520,7 @@ fn results(text: &str, mode: Mode, search: &crate::search::Search, extra: Extra)
     }
     // The calendar: what's on, and an event said for sure ("event …").
     if crate::calendar::agenda_asked(q) {
-        section(&mut items, "Calendar", agenda());
+        section(&mut items, "Calendar", vec![Item::Waiting { asked: "What's on, today and tomorrow".into(), kind: "Event", icon: ("calendar", commands::CALENDAR), fetch: Fetch::Agenda }]);
     }
     let event = crate::calendar::parse(q);
     let mut maybe_event = None;
@@ -2381,15 +2531,7 @@ fn results(text: &str, mode: Mode, search: &crate::search::Search, extra: Extra)
     }
     // This Mac: what it is, its space, its addresses.
     if crate::this_mac::about_asked(q) {
-        let a = crate::this_mac::about();
-        let version = macos::os_version().replace("Version ", "macOS ");
-        let summary = [a.chip.as_str(), a.memory.as_str(), version.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-        let mut rows = vec![Item::Answer { shown: a.model.clone(), copied: format!("{} ({}) · {summary} · Serial {}", a.model, a.identifier, a.serial), sum: summary, kind: "This Mac", icon: ("laptopcomputer", commands::SYSTEM) }];
-        if !a.serial.is_empty() {
-            rows.push(Item::Answer { shown: a.serial.clone(), copied: a.serial.clone(), sum: format!("Serial number · {}", a.identifier), kind: "Serial", icon: ("number", commands::SYSTEM) });
-        }
-        rows.push(row("About This Mac".into(), "In System Settings".into(), "System Settings", ("info.circle.fill", commands::SYSTEM), commands::Run::Settings("com.apple.SystemProfiler.AboutExtension")));
-        section(&mut items, "This Mac", rows);
+        section(&mut items, "This Mac", vec![Item::Waiting { asked: "What this Mac is".into(), kind: "This Mac", icon: ("laptopcomputer", commands::SYSTEM), fetch: Fetch::AboutMac }]);
     }
     if crate::this_mac::storage_asked(q)
         && let Some((free, size)) = crate::this_mac::storage()
@@ -2611,7 +2753,9 @@ fn results(text: &str, mode: Mode, search: &crate::search::Search, extra: Extra)
         // row that asks, "f " and what's typed.)
         let plain = crate::natural::translate(q);
         if plain.is_some() || extra.files {
-            let room = if plain.is_some() { SHOWN } else { SHOWN.saturating_sub(items.len()).min(if items.is_empty() { SHOWN } else { 5 }).max(3) };
+            // (What's still waited for, as the rows it'll be.)
+            let above: usize = items.iter().map(|i| if let Item::Waiting { fetch, .. } = i { fetch.room() } else { 1 }).sum();
+            let room = if plain.is_some() { SHOWN } else { SHOWN.saturating_sub(above).min(if items.is_empty() { SHOWN } else { 5 }).max(3) };
             let mut files = search.quick_open(q, room + APPS)?;
             // (Nor a link to an app listed: Safari's, in /Applications. The
             // index doesn't say it's a link.)
@@ -2731,6 +2875,11 @@ pub struct QuickPanel {
     /// taken), and those being taken; the files go when the panel does.
     pictures: HashMap<u32, Option<PathBuf>>,
     picturing: HashSet<u32>,
+    /// The pictures shown (beside the list, on a card, an extension's rows'),
+    /// let go of with the panel: GPUI's own cache keeps each for good. And
+    /// those shown beside the list lately, the last shown last.
+    images: Entity<RetainAllImageCache>,
+    beside: Vec<PathBuf>,
     switching: Switching,
     /// Switch Window's shortcut pressed again before the windows were
     /// listed: how many windows on from the one picked first.
@@ -2865,6 +3014,8 @@ impl QuickPanel {
             mode,
             pictures: HashMap::new(),
             picturing: HashSet::new(),
+            images: RetainAllImageCache::new(cx),
+            beside: Vec::new(),
             switching: Switching::No,
             steps: 0,
             front: macos::front_app().map(|(name, _)| name),
@@ -2929,28 +3080,29 @@ impl QuickPanel {
         let mode = self.mode;
         // (Kept, to come up with next time: see `Seed`.)
         let seeds = mode == Mode::Search && text.is_empty() && self.selection.is_none();
+        // (Full-width letters and digits as plain: "１００ ｕｓｄ".)
+        let found = cx.background_executor().spawn(async move { results(&crate::apps::plain_width(&text), mode, &search, extra) });
+        let running = cx.background_executor().spawn(async { running() });
         self.task = cx.spawn(async move |this, cx| {
-            // (Full-width letters and digits as plain: "１００ ｕｓｄ".)
-            let (found, running) = cx.background_executor().spawn(async move { (results(&crate::apps::plain_width(&text), mode, &search, extra), running()) }).await;
-            // What's from the internet (a price, the air), fetched now the
-            // rest's ready: shown with it if it's quick, else shown waiting
-            // and put in once it's here.
-            let (found, later) = match found {
-                Ok((mut items, mut sections)) => {
-                    let fetches = waiting(&items);
-                    let mut later = None;
-                    if !fetches.is_empty() {
-                        let fetching = cx.background_executor().spawn(async move { fetches.into_iter().map(|(at, fetch)| (at, fetch.rows())).collect::<Vec<_>>() });
-                        let soon = cx.background_executor().timer(std::time::Duration::from_millis(150));
-                        match futures::future::select(fetching, soon).await {
-                            futures::future::Either::Left((fetched, _)) => fill(&mut items, &mut sections, fetched),
-                            futures::future::Either::Right((_, fetching)) => later = Some(fetching),
-                        }
-                    }
-                    (Ok((items, sections)), later)
+            let (mut found, running) = futures::join!(found, running);
+            // What takes a while (the internet's, what's in Reminders), each
+            // by itself now the rest's ready: shown waiting, and put in as it
+            // comes. What's kept from before is back at once: shown with the
+            // rest.
+            let mut fetches = futures::stream::FuturesUnordered::new();
+            let mut places = Vec::new();
+            if let Ok((items, sections)) = &mut found {
+                for (n, (at, fetch)) in waiting(items).into_iter().enumerate() {
+                    places.push(at);
+                    fetches.push(cx.background_executor().spawn(async move { (n, fetch.rows()) }));
                 }
-                Err(e) => (Err(e), None),
-            };
+                if !fetches.is_empty() {
+                    let mut soon = cx.background_executor().timer(SOON);
+                    while let futures::future::Either::Left((Some((n, rows)), _)) = futures::future::select(fetches.next(), &mut soon).await {
+                        fill(items, sections, take_place(&mut places, n, rows.len()), rows);
+                    }
+                }
+            }
             this.update(cx, |this, cx| {
                 // (A page opened meanwhile, as Quick Open came up for it:
                 // what was found for its search isn't the page's.)
@@ -2983,82 +3135,71 @@ impl QuickPanel {
                 cx.notify();
             })
             .ok();
-            if let Some(fetching) = later {
-                let fetched = fetching.await;
-                this.update(cx, |this, cx| this.fetched(fetched, cx)).ok();
-            }
-            // (A translation to work out, now the rest is shown.)
-            let pending = this.update(cx, |this, _| {
-                this.items.iter().enumerate().find_map(|(i, item)| match item {
-                    Item::Card(card) => card.pending.clone().map(|p| (i, p)),
-                    _ => None,
-                })
-            });
-            if let Ok(Some((ix, pending))) = pending {
+            let mut late = (this.clone(), cx.clone());
+            let filling = async {
+                let (this, cx) = &mut late;
+                while let Some((n, rows)) = fetches.next().await {
+                    let at = take_place(&mut places, n, rows.len());
+                    this.update(cx, |this, cx| this.fetched(at, rows, cx)).ok();
+                }
+            };
+            // (A translation to work out, or the weather, now the rest is
+            // shown. Where its card is, looked for again once it's done.)
+            let working_out = async {
+                let Ok(Some((_, pending))) = this.update(cx, |this, _| this.pending()) else { return };
                 // (Once typing stops: a keystroke before drops this.)
                 cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
                 match pending {
                     Pending::Translate(text, from, to) => {
                         let outcome = cx.background_executor().spawn(async move { crate::translate::run(&text, from, to) }).await;
-                        this.update(cx, |this, cx| this.translated(ix, outcome, from, to, cx)).ok();
+                        this.update(cx, |this, cx| this.translated(outcome, from, to, cx)).ok();
                     }
                     Pending::Weather(place, at) => {
                         let forecast = cx.background_executor().spawn(async move { crate::weather::fetch(&place, at) }).await;
-                        this.update(cx, |this, cx| this.forecast(ix, forecast, cx)).ok();
+                        this.update(cx, |this, cx| this.forecast(forecast, cx)).ok();
                     }
                 }
-            }
+            };
+            futures::join!(filling, working_out);
         });
     }
 
     /// The lines shown, from the results and their sections: each
     /// section's heading, then its items, a line each (emoji: in rows).
     fn lay_out(&mut self) {
-        self.lines.clear();
-        let mut starts = self.sections.clone();
-        if starts.first().is_none_or(|(at, _)| *at > 0) && !self.items.is_empty() {
-            starts.insert(0, (0, "".into()));
-        }
-        for (n, (from, title)) in starts.iter().enumerate() {
-            let from = *from;
-            let to = starts.get(n + 1).map_or(self.items.len(), |s| s.0);
-            if !title.is_empty() {
-                self.lines.push(Line::Heading(title.clone()));
-            }
-            if matches!(self.items.get(from), Some(Item::Emoji(_))) {
-                let mut at = from;
-                while at < to {
-                    self.lines.push(Line::Cells(at, (at + COLUMNS).min(to)));
-                    at += COLUMNS;
-                }
-            } else {
-                let items = &self.items;
-                self.lines.extend((from..to).map(|i| match &items[i] {
-                    Item::Card(card) => Line::Card(i, card.height()),
-                    _ => Line::Item(i),
-                }));
-            }
-        }
+        self.lines = lines(&self.items, &self.sections);
         self.list.reset(self.lines.len());
     }
 
-    /// What was fetched from the internet, in its waiting rows' places
-    /// (the row picked kept picked).
-    fn fetched(&mut self, fetched: Vec<(usize, Vec<Item>)>, cx: &mut Context<Self>) {
-        let picked = self.selected;
-        let moved: usize = fetched.iter().filter(|(at, rows)| *at < picked && !rows.is_empty()).map(|(_, rows)| rows.len() - 1).sum();
-        fill(&mut self.items, &mut self.sections, fetched);
+    /// What the waiting row at `at` was waiting for, in its place: the row
+    /// picked kept picked, and where it is on screen.
+    fn fetched(&mut self, at: usize, rows: Vec<Item>, cx: &mut Context<Self>) {
+        // (An extension's page opened meanwhile: its rows are its own.)
+        if !matches!(self.items.get(at), Some(Item::Waiting { .. })) {
+            return;
+        }
+        let (scrolled, was) = (self.scrolled(), self.top_of_picked());
+        (self.selected, self.confirming) = (moved(self.selected, at, rows.len()), self.confirming.map(|i| moved(i, at, rows.len())));
+        fill(&mut self.items, &mut self.sections, at, rows);
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
         self.lay_out();
-        self.selected = (picked + moved).min(self.items.len().saturating_sub(1));
+        self.scroll_to(scrolled + self.top_of_picked() - was);
         cx.notify();
     }
 
+    /// The card that's still to be worked out, if there is one.
+    fn pending(&self) -> Option<(usize, Pending)> {
+        self.items.iter().enumerate().find_map(|(i, item)| match item {
+            Item::Card(card) => card.pending.clone().map(|p| (i, p)),
+            _ => None,
+        })
+    }
+
     /// The weather's card, with the weather (or why not).
-    fn forecast(&mut self, ix: usize, forecast: Result<crate::weather::Forecast, String>, cx: &mut Context<Self>) {
+    fn forecast(&mut self, forecast: Result<crate::weather::Forecast, String>, cx: &mut Context<Self>) {
+        let Some((ix, _)) = self.pending() else { return };
         let Some(Item::Card(card)) = self.items.get_mut(ix) else { return };
-        if card.pending.take().is_none() {
-            return;
-        }
+        card.pending = None;
         match forecast {
             Ok(f) => *card = weather_card(&f),
             Err(why) => {
@@ -3075,12 +3216,11 @@ impl QuickPanel {
     }
 
     /// The translation's card, translated (or why not).
-    fn translated(&mut self, ix: usize, outcome: crate::translate::Outcome, from: &crate::translate::Language, to: &crate::translate::Language, cx: &mut Context<Self>) {
+    fn translated(&mut self, outcome: crate::translate::Outcome, from: &crate::translate::Language, to: &crate::translate::Language, cx: &mut Context<Self>) {
         use crate::translate::Outcome;
+        let Some((ix, _)) = self.pending() else { return };
         let Some(Item::Card(card)) = self.items.get_mut(ix) else { return };
-        if card.pending.take().is_none() {
-            return;
-        }
+        card.pending = None;
         match outcome {
             Outcome::Done(text) => {
                 card.text = text.replace('\n', " ");
@@ -3186,10 +3326,8 @@ impl QuickPanel {
     fn reveal(&self) {
         let Some(line) = self.lines.iter().position(|l| l.holds(self.selected)) else { return };
         let first = if line > 0 && matches!(self.lines[line - 1], Line::Heading(_)) { line - 1 } else { line };
-        let top_of = |line: usize| self.lines[..line].iter().map(Line::height).sum::<f32>();
-        let scrolled = self.list.logical_scroll_top();
-        let now = top_of(scrolled.item_ix.min(self.lines.len())) + f32::from(scrolled.offset_in_item);
-        let (top, bottom, view) = (top_of(first), top_of(line) + self.lines[line].height(), self.list_height());
+        let now = self.scrolled();
+        let (top, bottom, view) = (self.top_of(first), self.top_of(line) + self.lines[line].height(), self.list_height());
         let to = if top < now {
             top
         } else if bottom > now + view {
@@ -3197,6 +3335,27 @@ impl QuickPanel {
         } else {
             return;
         };
+        self.scroll_to(to);
+    }
+
+    /// How far down the list a line is.
+    fn top_of(&self, line: usize) -> f32 {
+        self.lines[..line].iter().map(Line::height).sum()
+    }
+
+    fn top_of_picked(&self) -> f32 {
+        self.lines.iter().position(|l| l.holds(self.selected)).map_or(0., |line| self.top_of(line))
+    }
+
+    /// How far down the list is scrolled.
+    fn scrolled(&self) -> f32 {
+        let top = self.list.logical_scroll_top();
+        self.top_of(top.item_ix.min(self.lines.len())) + f32::from(top.offset_in_item)
+    }
+
+    /// Scroll the list `to` that far down, or as far as it goes.
+    fn scroll_to(&self, to: f32) {
+        let to = to.min(self.top_of(self.lines.len()) - self.list_height()).max(0.);
         // (Back into a line and how far into it.)
         let (mut item_ix, mut above) = (0, 0.);
         while item_ix < self.lines.len() && above + self.lines[item_ix].height() <= to {
@@ -4181,7 +4340,7 @@ impl QuickPanel {
     fn render_line(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let i = match self.lines.get(ix) {
             Some(Line::Heading(text)) => return self.heading(text.clone()),
-            Some(&Line::Item(i)) if matches!(self.items.get(i), Some(Item::Unfinished { .. } | Item::Waiting { .. })) => return self.render_coming(i, window, cx),
+            Some(&(Line::Item(i) | Line::Card(i, _))) if matches!(self.items.get(i), Some(Item::Unfinished { .. } | Item::Waiting { .. })) => return self.render_coming(i, window, cx),
             Some(&Line::Item(i)) if matches!(self.items.get(i), Some(Item::Ext(_))) => return self.render_ext_line(i, window, cx),
             Some(&Line::Item(i)) if i < self.items.len() => i,
             Some(&Line::Card(i, height)) if i < self.items.len() => return self.render_card(i, height, window, cx),
@@ -4220,9 +4379,11 @@ impl QuickPanel {
                 let icon = match &clip.what {
                     What::Text(_) => Self::tile("text.alignleft", commands::CLIPBOARD, window),
                     What::Link(_) => Self::tile("link", commands::FINDER2, window),
-                    What::Image { .. } => match clip.image() {
-                        Some(file) => img(file).size(px(ICON)).rounded(px(4.)).object_fit(ObjectFit::Cover).into_any_element(),
-                        None => Self::tile("photo", commands::CLIPBOARD, window),
+                    // (A thumbnail, not the picture whole; with pixels
+                    // enough to fill the square with a long one's middle.)
+                    What::Image { .. } => match clip.image().and_then(Entry::from_path).and_then(|e| cx.global_mut::<PanelIcons>().0.get(&e, icon_px * 4)) {
+                        Some(shown) if shown.thumbnail => img(shown.image).size(px(ICON)).rounded(px(4.)).object_fit(ObjectFit::Cover).into_any_element(),
+                        _ => Self::tile("photo", commands::CLIPBOARD, window),
                     },
                     What::Files(paths) => match paths.first().and_then(|p| Entry::from_path(p.clone())) {
                         Some(e) => file_image(cx.global_mut::<PanelIcons>().0.get(&e, icon_px), &e, ICON, palette.accent),
@@ -4308,7 +4469,7 @@ impl QuickPanel {
 
     /// A row of what's coming: half a question ("18% of …", and what's
     /// still to be typed), or an answer on its way (a shimmer where it'll
-    /// be, its icon breathing).
+    /// be, its icon breathing; and under it, faint, the rows it'll take).
     fn render_coming(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = self.palette;
         let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
@@ -4346,6 +4507,18 @@ impl QuickPanel {
             _ => return div().into_any_element(),
         };
         let waiting = matches!(self.items[i], Item::Waiting { .. });
+        let room = if let Item::Waiting { fetch, .. } = &self.items[i] { fetch.room() } else { 1 };
+        let faint = palette.label.opacity(if dark { 0.06 } else { 0.045 });
+        let more = (1..room).map(|n| {
+            div()
+                .h(px(ROW))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().size(px(ICON)).flex_shrink_0().rounded(px(5.)).bg(faint))
+                .child(div().w(px([180., 150., 210.][n % 3])).h(px(12.)).rounded_full().bg(faint))
+        });
         let row = div()
             .id(("quick", i))
             .h(px(ROW))
@@ -4378,7 +4551,7 @@ impl QuickPanel {
                     }
                 }))
             });
-        div().w_full().px_2().child(row).into_any_element()
+        div().w_full().px_2().child(row).children(more).into_any_element()
     }
 
     /// A card: a translation, a word's meaning. (Its text at a set width:
@@ -4415,7 +4588,7 @@ impl QuickPanel {
             .overflow_hidden()
             .when(i == self.selected, |d| d.bg(self.highlight(window)))
             .child(match &card.image {
-                Some(image) => img(image.clone()).size(px(CARD_IMAGE)).rounded(px(6.)).flex_shrink_0().into_any_element(),
+                Some(image) => img(image.clone()).image_cache(&self.images).size(px(CARD_IMAGE)).rounded(px(6.)).flex_shrink_0().into_any_element(),
                 None => div().mt(px(if first_line { 19. } else { 1. })).child(Self::tile(card.icon.0, card.icon.1, window)).into_any_element(),
             })
             .child(
@@ -4518,8 +4691,7 @@ impl QuickPanel {
         if self.pictures.contains_key(&id) || !self.picturing.insert(id) {
             return;
         }
-        // (Numbered across panels: GPUI keeps images by their path, so a
-        // path used before would show the old picture.)
+        // (Numbered across panels: one that's going removes its files.)
         static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         cx.spawn(async move |this, cx| {
@@ -4539,6 +4711,23 @@ impl QuickPanel {
         .detach();
     }
 
+    /// The picture beside the list, if there's one, kept in memory with the
+    /// last few; the ones before those, let go of.
+    fn keep_beside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let file = match self.items.get(self.selected) {
+            Some(Item::Clip(clip)) => clip.image(),
+            Some(Item::Command(Command { run: commands::Run::FocusWindow { id, .. }, .. })) => self.pictures.get(id).cloned().flatten(),
+            _ => None,
+        };
+        let Some(file) = file.filter(|f| self.beside.last() != Some(f)) else { return };
+        self.beside.retain(|f| *f != file);
+        self.beside.push(file);
+        if self.beside.len() > PICTURES_KEPT {
+            let oldest = Resource::from(self.beside.remove(0));
+            self.images.update(cx, |images, cx| images.remove(&oldest, window, cx));
+        }
+    }
+
     /// Switch Window's: the window picked as it looks (or, minimized, its
     /// app's icon), its app and its title.
     fn render_window_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -4556,7 +4745,7 @@ impl QuickPanel {
         let (app, state) = subtitle.split_once(" · ").map_or((subtitle.clone(), None), |(a, s)| (a.to_string(), Some(s.to_string())));
         let icon_px = (96. * window.scale_factor()).round() as u32;
         let shown = match self.pictures.get(&id) {
-            Some(Some(file)) => img(file.clone()).w_full().h_full().object_fit(ObjectFit::Contain).into_any_element(),
+            Some(Some(file)) => img(file.clone()).image_cache(&self.images).w_full().h_full().object_fit(ObjectFit::Contain).into_any_element(),
             // (None could be taken, or it's being taken: its app's icon.)
             _ => match app_path.and_then(Entry::from_path) {
                 Some(e) => div().size_full().flex().items_center().justify_center().child(file_image(cx.global_mut::<PanelIcons>().0.get(&e, icon_px), &e, 96., palette.accent)).into_any_element(),
@@ -4597,7 +4786,7 @@ impl QuickPanel {
             What::Link(url) => (div().text_size(px(14.)).text_color(palette.accent).child(url.clone()).into_any_element(), Vec::new()),
             What::Image { w, h, .. } => (
                 match clip.image() {
-                    Some(file) => img(file).w_full().h(px(LIST - 120.)).object_fit(ObjectFit::Contain).into_any_element(),
+                    Some(file) => img(file).image_cache(&self.images).w_full().h(px(LIST - 120.)).object_fit(ObjectFit::Contain).into_any_element(),
                     None => div().into_any_element(),
                 },
                 vec![("Size", format!("{w} × {h}"))],
@@ -4686,6 +4875,7 @@ impl Drop for QuickPanel {
 impl Render for QuickPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.picture_picked(cx);
+        self.keep_beside(window, cx);
         // (Switch Window's keys let go before the windows were listed: now
         // they are, it switches.)
         if self.switching == Switching::LetGo && !self.items.is_empty() {
@@ -4736,8 +4926,8 @@ impl Render for QuickPanel {
         let line = (text_size * 1.3).round();
         let empty = self.input.read(cx).value().is_empty();
         let ghost = self.ghost(window, cx);
-        // (Something on its way from the internet: a light along the
-        // field's edge, as long as it takes.)
+        // (Something on its way: a light along the field's edge, as long as
+        // it takes.)
         let loading = self.acting.is_none() && self.items.iter().any(|item| matches!(item, Item::Waiting { .. } | Item::Card(Card { pending: Some(_), .. })));
         // (An extension's page working on it: the light, or how far along.)
         let page_loading = self.page_loading();
@@ -4940,10 +5130,65 @@ impl Render for QuickPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, completion, cut, files_asked, hint};
+    use super::{Fetch, Item, Line, ROW, completion, cut, files_asked, fill, hint, lines, moved, row, take_place};
     use crate::commands::{self, Command, Icon};
     use crate::listing::Entry;
     use crate::settings::Quicklink;
+
+    fn named_row(name: &str) -> Item {
+        row(name.into(), String::new(), "Command", ("circle", 0), commands::Run::Fill(name.into()))
+    }
+
+    fn waiting_row(fetch: Fetch) -> Item {
+        Item::Waiting { asked: String::new(), kind: "", icon: ("circle", 0), fetch }
+    }
+
+    fn names(items: &[Item]) -> Vec<String> {
+        items.iter().map(|i| if let Item::Waiting { .. } = i { "…".into() } else { super::QuickPanel::title(i).to_string() }).collect()
+    }
+
+    /// How far down the list the row at `ix` is.
+    fn top(items: &[Item], sections: &[(usize, gpui::SharedString)], ix: usize) -> f32 {
+        lines(items, sections).iter().take_while(|l| !l.holds(ix)).map(Line::height).sum()
+    }
+
+    #[test]
+    fn answers_take_their_place() {
+        // Three waited for, and what comes for each: more rows than one,
+        // none, one.
+        let comes = [vec!["a1", "a2"], vec![], vec!["c1"]];
+        let start = || {
+            let items = vec![named_row("first"), waiting_row(Fetch::Air(crate::air::Asked { place: None, uv: false })), waiting_row(Fetch::Batteries(None, false)), named_row("between"), waiting_row(Fetch::PublicIp), named_row("last")];
+            let sections = vec![(0, "Air".into()), (2, "Battery".into()), (3, "Between".into()), (4, "IP".into()), (5, "Web".into())];
+            (items, sections)
+        };
+        // (In whatever order they come, each goes where it waited.)
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let (mut items, mut sections) = start();
+            let mut places: Vec<usize> = super::waiting(&items).into_iter().map(|(at, _)| at).collect();
+            let mut picked = 3;
+            for n in order {
+                let rows: Vec<Item> = comes[n].iter().map(|name| named_row(name)).collect();
+                let at = take_place(&mut places, n, rows.len());
+                assert!(matches!(items[at], Item::Waiting { .. }));
+                picked = moved(picked, at, rows.len());
+                let (was, below) = (top(&items, &sections, items.len() - 1), items.len() - 1);
+                let filled = rows.len();
+                fill(&mut items, &mut sections, at, rows);
+                // (As many as there was room for: what's below hasn't moved.)
+                if filled > 0 {
+                    assert_eq!(top(&items, &sections, moved(below, at, filled)), was);
+                }
+                assert_eq!(names(&items)[picked], "between", "the row picked stays picked");
+            }
+            assert_eq!(names(&items), ["first", "a1", "a2", "between", "c1", "last"]);
+            // (Nothing came for Battery: no heading for it either.)
+            let sections: Vec<(usize, &str)> = sections.iter().map(|(at, title)| (*at, title.as_ref())).collect();
+            assert_eq!(sections, [(0, "Air"), (3, "Between"), (4, "IP"), (5, "Web")]);
+        }
+        let (items, sections) = start();
+        assert_eq!(lines(&items, &sections)[2].height(), 2. * ROW, "room for the air's two rows");
+    }
 
     #[test]
     fn files_only() {

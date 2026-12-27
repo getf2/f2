@@ -5,6 +5,7 @@
 //! in the languages the Mac reads or types too ("メモ", "메모": Notes),
 //! hiragana for katakana ("めも") and full-width letters for plain.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -17,8 +18,8 @@ pub struct App {
     pub path: PathBuf,
     /// Its folder's name, lowercase ("notes"): one app, once.
     key: String,
-    /// Each of its names, folded (see `fold`), with its initials ("vsc").
-    names: Vec<(String, String)>,
+    /// Each of its names, folded (see `fold`).
+    names: Vec<String>,
 }
 
 /// Full-width letters, digits and spaces as plain ones ("１００ｕｓｄ" as
@@ -36,13 +37,20 @@ pub fn plain_width(text: &str) -> String {
 
 /// For matching: lowercase, katakana as hiragana ("メモ" as "めも"), and
 /// full-width letters and digits as plain ("ｍｅｍｏ" as "memo"), as a
-/// Japanese keyboard types them.
-pub fn fold(text: &str) -> String {
+/// Japanese keyboard types them. (Most are so already, thousands of them
+/// at each key typed: those aren't copied.)
+pub fn fold(text: &str) -> Cow<'_, str> {
+    if text.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        return Cow::Borrowed(text);
+    }
     plain_width(text).chars().map(|c| if ('ァ'..='ヶ').contains(&c) { char::from_u32(c as u32 - 0x60).unwrap_or(c) } else { c }).flat_map(char::to_lowercase).collect()
 }
 
-fn initials(lower: &str) -> String {
-    lower.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.chars().next()).collect()
+/// Whether `name`'s words' initials start with `query` ("vsc": Visual
+/// Studio Code).
+fn initials_start(name: &str, query: &str) -> bool {
+    let mut initials = name.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.chars().next());
+    query.chars().all(|q| initials.next() == Some(q))
 }
 
 /// Where apps are, and how deep to look in each (Applications holds
@@ -95,12 +103,11 @@ fn collect(path: &Path, depth: usize, languages: &[String], apps: &mut Vec<App>)
         let mut all = names_of(path, languages);
         let name = all.first().cloned().unwrap_or_else(|| stem.clone());
         all.push(stem.clone());
-        let mut names: Vec<(String, String)> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
         for n in all {
-            let folded = fold(&n);
-            if !names.iter().any(|(f, _)| *f == folded) {
-                let initials = initials(&folded);
-                names.push((folded, initials));
+            let folded = fold(&n).into_owned();
+            if !names.contains(&folded) {
+                names.push(folded);
             }
         }
         apps.push(App { name, path: path.to_path_buf(), key: stem.to_lowercase(), names });
@@ -150,16 +157,15 @@ pub fn installed() -> Arc<Vec<App>> {
 /// How well `query` (lowercase) matches `name` (an app's, a command's),
 /// if it does at all.
 pub fn name_score(name: &str, query: &str) -> Option<f32> {
-    let folded = fold(name);
-    scored(&folded, &initials(&folded), &fold(query))
+    scored(&fold(name), &fold(query))
 }
 
 /// Its best name's score.
 fn score(app: &App, query: &str) -> Option<f32> {
-    app.names.iter().filter_map(|(name, initials)| scored(name, initials, query)).fold(None, |best: Option<f32>, s| Some(best.map_or(s, |b| b.max(s))))
+    app.names.iter().filter_map(|name| scored(name, query)).fold(None, |best: Option<f32>, s| Some(best.map_or(s, |b| b.max(s))))
 }
 
-fn scored(name: &str, initials: &str, query: &str) -> Option<f32> {
+fn scored(name: &str, query: &str) -> Option<f32> {
     if name == query {
         return Some(100.);
     }
@@ -169,7 +175,7 @@ fn scored(name: &str, initials: &str, query: &str) -> Option<f32> {
     if name.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(query)) {
         return Some(60.);
     }
-    if initials.starts_with(query) && query.len() > 1 {
+    if query.len() > 1 && initials_start(name, query) {
         return Some(55.);
     }
     if name.contains(query) {
@@ -221,7 +227,7 @@ mod tests {
         }
     }
 
-    use super::{App, fold, initials, score};
+    use super::{App, fold, score};
 
     fn app(name: &str) -> App {
         app_in(name, &[])
@@ -229,7 +235,7 @@ mod tests {
 
     /// An app called `name`, and also `others`.
     fn app_in(name: &str, others: &[&str]) -> App {
-        let names = std::iter::once(name).chain(others.iter().copied()).map(|n| (fold(n), initials(&fold(n)))).collect();
+        let names = std::iter::once(name).chain(others.iter().copied()).map(|n| fold(n).into_owned()).collect();
         App { name: name.into(), path: Default::default(), key: name.to_lowercase(), names }
     }
 
@@ -243,6 +249,14 @@ mod tests {
         assert_eq!(score(&notes, "not"), Some(80.));
         let settings = app_in("System Settings", &["システム設定"]);
         assert!(score(&settings, &fold("設定")).is_some());
+    }
+
+    #[test]
+    fn folded() {
+        for (text, folded) in [("notes", "notes"), ("Notes 2", "notes 2"), ("ÍSLAND", "ísland"), ("ｍｅｍｏ", "memo"), ("メモ", "めも"), ("나의\u{a0}찾기", "나의 찾기"), ("", "")] {
+            assert_eq!(fold(text), folded);
+        }
+        assert!(matches!(fold("notes +1"), std::borrow::Cow::Borrowed(_)), "as it is, not copied");
     }
 
     #[test]

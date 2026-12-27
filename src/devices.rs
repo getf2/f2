@@ -6,6 +6,7 @@
 //! needed to look); connecting is IOBluetooth's (macOS asks the first time).
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -151,6 +152,39 @@ pub fn mac_battery() -> Option<(String, String, &'static str)> {
     Some((format!("{}%", b.percent), about, symbol))
 }
 
+/// The sound outputs, now. Asked at each letter from the fourth, by a
+/// thread of its own: macOS's sound server says at once, but can take
+/// seconds as a device comes or goes, and Quick Open's other rows don't
+/// wait for that. (Then, as they were last listed.)
+fn outputs() -> Vec<macos::Output> {
+    static LISTED: Mutex<Vec<macos::Output>> = Mutex::new(Vec::new());
+    static LISTING: AtomicBool = AtomicBool::new(false);
+    if !LISTING.swap(true, Ordering::SeqCst) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let found = macos::audio_outputs();
+            *LISTED.lock().unwrap() = found.clone();
+            LISTING.store(false, Ordering::SeqCst);
+            let _ = tx.send(found);
+        });
+        if let Ok(found) = rx.recv_timeout(Duration::from_millis(100)) {
+            return found;
+        }
+    }
+    LISTED.lock().unwrap().clone()
+}
+
+fn earbuds_asked(wanted: &str) -> bool {
+    matches!(wanted, "airpods" | "airpods pro" | "airpods max" | "headphones" | "earbuds" | "earphones" | "buds")
+}
+
+/// Whether what's asked for is earbuds or headphones, with a Bluetooth
+/// output here that may be them: `outputs_for` then looks at what's paired,
+/// which is slow.
+pub fn earbuds_here(q: &str) -> bool {
+    earbuds_asked(&q.trim().to_lowercase()) && outputs().iter().any(|o| o.kind == "bluetooth")
+}
+
 /// Sound outputs asked for, with their symbols and what they are ("Built-
 /// in", "Bluetooth"), the one in use first: all of them for "sound output"
 /// or "speakers"; earbuds and headphones for "airpods" (yours may be called
@@ -161,13 +195,13 @@ pub fn outputs_for(q: &str) -> Vec<(macos::Output, &'static str, &'static str)> 
     let wanted = said.unwrap_or(&lower).trim();
     let all = said.is_none()
         && matches!(wanted, "sound output" | "audio output" | "output" | "outputs" | "sound outputs" | "audio outputs" | "speaker" | "speakers" | "switch output" | "change output" | "sound device");
-    let earbuds = matches!(wanted, "airpods" | "airpods pro" | "airpods max" | "headphones" | "earbuds" | "earphones" | "buds");
+    let earbuds = earbuds_asked(wanted);
     // (Else only an output's own name, four letters of it at least: "mac"
     // isn't asking for the MacBook's speakers.)
     if !(all || earbuds || said.is_some() || wanted.chars().count() >= 4) {
         return Vec::new();
     }
-    let outputs = macos::audio_outputs();
+    let outputs = outputs();
     let paired = if earbuds && outputs.iter().any(|o| o.kind == "bluetooth") { paired() } else { Vec::new() };
     let mut found: Vec<(macos::Output, &'static str, &'static str)> = outputs
         .into_iter()
@@ -197,9 +231,9 @@ pub fn outputs_for(q: &str) -> Vec<(macos::Output, &'static str, &'static str)> 
     found
 }
 
-/// Paired devices to connect or disconnect, for "connect airpods",
-/// "disconnect mouse", "connect" (all). (Connecting: those not connected.)
-pub fn to_connect(q: &str) -> Option<(bool, Vec<Paired>)> {
+/// Whether devices are to be connected or disconnected ("connect airpods",
+/// "disconnect mouse"), and which: "" for "connect" (all).
+pub fn connect_asked(q: &str) -> Option<(bool, String)> {
     let lower = q.trim().to_lowercase();
     let (connect, rest) = if let Some(rest) = lower.strip_prefix("disconnect") {
         (false, rest)
@@ -216,18 +250,24 @@ pub fn to_connect(q: &str) -> Option<(bool, Vec<Paired>)> {
         // ("connections", "connectivity".)
         return None;
     }
+    Some((connect, rest.to_string()))
+}
+
+/// The paired devices to connect (those not connected), or disconnect, by
+/// `name` ("": all). (Waits on `paired`: not on the main thread.)
+pub fn to_connect(connect: bool, name: &str) -> Vec<Paired> {
     // (Accessories only, headphones and speakers first: not a phone, an iPad
     // or another Mac, which System Information gives no kind.)
     let mut devices: Vec<Paired> = paired()
         .into_iter()
         .filter(|d| d.connected != connect && !d.kind.is_empty())
-        .filter(|d| rest.is_empty() || crate::commands::matches(&d.name, &d.words(), rest).is_some_and(|s| s >= 60.))
+        .filter(|d| name.is_empty() || crate::commands::matches(&d.name, &d.words(), name).is_some_and(|s| s >= 60.))
         .collect();
     devices.sort_by_key(|d| {
         let kind = d.kind.to_lowercase();
         if kind.contains("headphones") || kind.contains("headset") { 0 } else if kind.contains("speaker") { 1 } else { 2 }
     });
-    Some((connect, devices))
+    devices
 }
 
 /// Connect to a device (or disconnect it), and say how it went (waits for
@@ -267,7 +307,7 @@ pub fn connect(address: &str, name: &str, connect: bool) -> Note {
 
 #[cfg(test)]
 mod tests {
-    use super::{battery_asked, read_paired};
+    use super::{battery_asked, earbuds_asked, read_paired};
 
     #[test]
     fn asked() {
@@ -276,6 +316,16 @@ mod tests {
         assert!(battery_asked("how much battery?"));
         assert!(!battery_asked("battery chargers for sale near me"));
         assert!(!battery_asked("batteryless"));
+        assert!(earbuds_asked("airpods") && !earbuds_asked("airports"));
+    }
+
+    #[test]
+    fn to_connect() {
+        use super::connect_asked;
+        assert_eq!(connect_asked("connect"), Some((true, String::new())), "all of them");
+        assert_eq!(connect_asked("Connect to my AirPods"), Some((true, "airpods".into())));
+        assert_eq!(connect_asked("disconnect mouse"), Some((false, "mouse".into())));
+        assert_eq!(connect_asked("connectivity"), None);
     }
 
     #[test]

@@ -41,7 +41,8 @@ pub fn find(query: &str) -> Vec<&'static Emoji> {
         .filter_map(|(i, e)| {
             let named = crate::apps::name_score(e.name, &query);
             // (Any word of its, or any of its keywords: "+1", "thumbs up".)
-            let worded = e.words.split(" | ").flat_map(|w| std::iter::once(w).chain(w.split(' '))).filter_map(|w| crate::apps::name_score(w, &query)).fold(None, |b: Option<f32>, s| Some(b.map_or(s, |b| b.max(s))));
+            // (One of a single word, once.)
+            let worded = e.words.split(" | ").flat_map(|w| std::iter::once(w).chain(w.split(' ').filter(move |one| one.len() < w.len()))).filter_map(|w| crate::apps::name_score(w, &query)).fold(None, |b: Option<f32>, s| Some(b.map_or(s, |b| b.max(s))));
             // (Its name counts most: "thumbs" is 👍's name's start, and only a
             // word of 👎's.)
             let score = match (named.map(|s| s + 20.), worded.map(|s| s - 2.)) {
@@ -95,7 +96,66 @@ pub fn used(text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{all, find, groups};
+    use super::{Emoji, all, find, groups};
+
+    /// `find` as it was, each name and word copied to be matched: the order
+    /// it gives is the one to keep.
+    fn found_before(query: &str) -> Vec<&'static Emoji> {
+        fn fold(text: &str) -> String {
+            crate::apps::plain_width(text).chars().map(|c| if ('ァ'..='ヶ').contains(&c) { char::from_u32(c as u32 - 0x60).unwrap_or(c) } else { c }).flat_map(char::to_lowercase).collect()
+        }
+        fn name_score(name: &str, query: &str) -> Option<f32> {
+            let (name, query) = (fold(name), fold(query));
+            let (name, query) = (name.as_str(), query.as_str());
+            let initials: String = name.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.chars().next()).collect();
+            if name == query {
+                return Some(100.);
+            }
+            if name.starts_with(query) {
+                return Some(80.);
+            }
+            if name.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(query)) {
+                return Some(60.);
+            }
+            if initials.starts_with(query) && query.len() > 1 {
+                return Some(55.);
+            }
+            // (Its letters in order, apart: under the 40 wanted, even with
+            // a name's 20 more.)
+            name.contains(query).then_some(40.)
+        }
+        let query = query.trim().to_lowercase();
+        let mut found: Vec<(f32, usize, &Emoji)> = all()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let named = name_score(e.name, &query);
+                let worded = e.words.split(" | ").flat_map(|w| std::iter::once(w).chain(w.split(' '))).filter_map(|w| name_score(w, &query)).fold(None, |b: Option<f32>, s| Some(b.map_or(s, |b| b.max(s))));
+                let score = match (named.map(|s| s + 20.), worded.map(|s| s - 2.)) {
+                    (Some(a), Some(b)) => a.max(b),
+                    (a, b) => a.or(b)?,
+                };
+                (score >= 40.).then_some((score, i, e))
+            })
+            .collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        found.into_iter().map(|(_, _, e)| e).collect()
+    }
+
+    #[test]
+    fn same_order_as_before() {
+        // (What's typed on the way to a name or a word, here and there in
+        // the list; and what's not plain lowercase letters.)
+        let typed = all().iter().step_by(340).filter_map(|e| e.words.split(" | ").last()).chain(all().iter().step_by(460).map(|e| e.name));
+        let mut queries: Vec<String> = typed.flat_map(|w| [1, 2, 4, 9].map(|n| w.chars().take(n).collect::<String>())).collect();
+        queries.extend(["+1", "thumbs up", "FLAG: ic", "ｓｍｉｌｅ", "メモ", "côte", "é", "u.s", "tu", "a b", "o'", "zzqqxx"].map(String::from));
+        queries.sort();
+        queries.dedup();
+        for q in &queries {
+            let texts = |found: Vec<&Emoji>| found.iter().map(|e| e.text).collect::<Vec<_>>();
+            assert_eq!(texts(find(q)), texts(found_before(q)), "for “{q}”");
+        }
+    }
 
     #[test]
     fn finds_by_name_and_word() {

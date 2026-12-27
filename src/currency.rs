@@ -3,8 +3,9 @@
 //! currency). At the European Central Bank's reference rates of the day
 //! (some 30 currencies), from Frankfurter (https://frankfurter.dev: free,
 //! no key), kept in the data folder and fetched again in the background
-//! once they're 12 hours old. The very first conversion waits for them, on
-//! the search's thread; without them (offline), it isn't answered.
+//! once they're 12 hours old. The very first conversion waits for them (in
+//! a row of its own: see `waits`); without them (offline), it isn't
+//! answered.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -87,6 +88,12 @@ pub fn answer(text: &str) -> Option<Answer> {
     let (amount, from, to) = parse(&text.trim().to_lowercase())?;
     let rates = rates()?;
     answer_with(amount, from, to, &rates, crate::macos::local_currency().as_deref())
+}
+
+/// Whether `text` asks for a conversion with no rates to answer it by yet:
+/// `answer` will fetch them, and wait.
+pub fn waits(text: &str) -> bool {
+    parse(&text.trim().to_lowercase()).is_some() && kept_rates().is_none() && !failed_lately()
 }
 
 fn answer_with(amount: f64, from: &str, to: Option<&str>, rates: &Rates, local: Option<&str>) -> Option<Answer> {
@@ -186,30 +193,37 @@ fn file() -> PathBuf {
     crate::settings::data_dir().join("exchange-rates.json")
 }
 
-/// The rates: as kept (fetched again in the background if they're old), or
-/// fetched now if there are none.
+/// The rates as kept (fetched again in the background if they're old), if
+/// there are any.
+fn kept_rates() -> Option<Rates> {
+    let mut held = RATES.lock().unwrap();
+    if held.is_none() {
+        *held = std::fs::read(file()).ok().and_then(|t| serde_json::from_slice(&t).ok());
+    }
+    let rates = held.as_ref()?;
+    if now().saturating_sub(rates.fetched) > STALE {
+        refresh_soon();
+    }
+    Some(rates.clone())
+}
+
+/// The rates, as kept, or fetched now if there are none.
 fn rates() -> Option<Rates> {
-    {
-        let mut held = RATES.lock().unwrap();
-        if held.is_none() {
-            *held = std::fs::read(file()).ok().and_then(|t| serde_json::from_slice(&t).ok());
+    kept_rates().or_else(|| {
+        if failed_lately() {
+            return None;
         }
-        if let Some(rates) = held.as_ref() {
-            if now().saturating_sub(rates.fetched) > STALE {
-                refresh_soon();
-            }
-            return Some(rates.clone());
-        }
-    }
-    if now().saturating_sub(FAILED.load(Ordering::SeqCst)) < RETRY {
-        return None;
-    }
-    fetch();
-    RATES.lock().unwrap().clone()
+        fetch();
+        RATES.lock().unwrap().clone()
+    })
+}
+
+fn failed_lately() -> bool {
+    now().saturating_sub(FAILED.load(Ordering::SeqCst)) < RETRY
 }
 
 fn refresh_soon() {
-    if now().saturating_sub(FAILED.load(Ordering::SeqCst)) < RETRY || REFRESHING.swap(true, Ordering::SeqCst) {
+    if failed_lately() || REFRESHING.swap(true, Ordering::SeqCst) {
         return;
     }
     std::thread::spawn(|| {

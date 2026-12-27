@@ -1169,20 +1169,26 @@ fn rebuild_all(shared: &Shared) {
 
 fn compact(shared: &Shared, why: &str) {
     let t = Instant::now();
-    let (ls, eid, synced) = {
+    let home = shared.home.as_bytes();
+    let path = shared.dir.join("index.bin");
+    // (Laid out under the read lock: searches go on. Nothing else changes
+    // the index but this thread.)
+    let read = || {
         let g = shared.live.read().unwrap();
         let live = g.as_ref().unwrap();
-        (live.to_listings(), live.event_id, live.synced_at)
+        (live.lay_out(), live.event_id, live.synced_at)
     };
-    let idx = Index::build(ls, eid, synced, shared.home.as_bytes());
-    let path = shared.dir.join("index.bin");
-    let saved = idx.save(&path);
+    let (laid, eid, synced) = read();
+    let saved = Index::save_laid(laid, eid, synced, home, &path);
     if let Err(e) = &saved {
         log(format!("save failed: {e}"));
     }
     note_skipped(&shared.dir);
-    // (After a failed save the file is older: keep the one just built.)
-    let idx = if saved.is_ok() { Index::load(&path).unwrap_or(idx) } else { idx };
+    // (After a failed save the file is older: folded in memory instead.)
+    let idx = saved.ok().and_then(|()| Index::load(&path)).unwrap_or_else(|| {
+        let (laid, eid, synced) = read();
+        Index::in_memory(laid, eid, synced, home)
+    });
     let n = idx.n;
     let mut new = Live::new(idx);
     {

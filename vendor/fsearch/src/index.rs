@@ -707,15 +707,6 @@ impl Index {
         }
         drop(ls);
         let n = pos;
-        blocks.sort_unstable();
-        let d = blocks.len();
-        let mut dir_of = vec![NONE; n];
-        for (k, b) in blocks.iter().enumerate() {
-            dir_of[b.0 as usize] = k as u32;
-        }
-        parent[..n].par_iter_mut().for_each(|p| *p = dir_of[*p as usize]);
-        parent[0] = 0;
-        drop(dir_of);
 
         // Intern names in entry order.
         let mut ids: HashMap<&[u8], u32, Fx> = HashMap::with_capacity_and_hasher(n / 3, Fx);
@@ -732,152 +723,32 @@ impl Index {
             });
             ent_name[i] = id;
         }
-        let u = ids.len();
         drop(ids);
-        // The names as stored: hash-like runs packed (see `pack_name`).
-        let (mut stored, mut soff) = (Vec::with_capacity(unames.len()), vec![0u32]);
-        for k in 0..u {
-            let nm = &unames[uoff[k] as usize..uoff[k + 1] as usize];
-            if !pack_name(nm, &mut stored) {
-                stored.extend_from_slice(nm);
-            }
-            soff.push(stored.len() as u32);
-        }
-        let words = u.div_ceil(64);
-        // Each 64-name block's word of every bitmap, then transposed so each
-        // bitmap is contiguous.
-        let mut by_block = vec![0u64; words * NBITMAPS];
-        by_block.par_chunks_mut(NBITMAPS).enumerate().for_each(|(w, out)| {
-            for k in w * 64..(w * 64 + 64).min(u) {
-                for b in name_bitmaps(&unames[uoff[k] as usize..uoff[k + 1] as usize]) {
-                    out[b] |= 1 << (k % 64);
-                }
-            }
-        });
-        let mut ubits = vec![0u64; words * NBITMAPS];
-        ubits.par_chunks_mut(words).enumerate().for_each(|(b, out)| {
-            for (w, o) in out.iter_mut().enumerate() {
-                *o = by_block[w * NBITMAPS + b];
-            }
-        });
-        drop(by_block);
-        enc.truncate(n);
-        // Entries grouped by name (counting sort keeps them ascending).
-        let mut ne_off = vec![0u32; u + 1];
-        for &id in &ent_name {
-            ne_off[id as usize + 1] += 1;
-        }
-        for k in 0..u {
-            ne_off[k + 1] += ne_off[k];
-        }
-        let mut fill = ne_off[..u].to_vec();
-        let mut ne = vec![0u32; n];
-        for (i, &id) in ent_name.iter().enumerate() {
-            ne[fill[id as usize] as usize] = i as u32;
-            fill[id as usize] += 1;
-        }
-        drop(fill);
-
-        // Subtree end: own block end, folded upward (children have larger ids).
-        let dir_entry: Vec<u32> = blocks.iter().map(|b| b.0).collect();
-        let mut end: Vec<u32> = blocks.iter().map(|b| b.1 + b.2).collect();
-        for k in (1..d).rev() {
-            let p = parent[dir_entry[k] as usize] as usize;
-            end[p] = end[p].max(end[k]);
-        }
-        let comps: Vec<&[u8]> = home.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
-        let mut prior = vec![0i8; d];
-        let mut depth = vec![0u8; d];
-        // How many leading components of `home` this dir's path matches;
-        // u8::MAX once it diverges.
-        let mut hm = vec![0u8; d];
-        for k in 1..d {
-            let e = dir_entry[k] as usize;
-            let p = parent[e] as usize;
-            let nm = &names[name_off[e] as usize..][..name_len[e] as usize];
-            depth[k] = depth[p].saturating_add(1);
-            hm[k] = match hm[p] {
-                u8::MAX => u8::MAX,
-                h if h as usize >= comps.len() => h,
-                h if comps[h as usize] == nm => h + 1,
-                _ => u8::MAX,
-            };
-            let entered_home = hm[k] as usize == comps.len() && (hm[p] as usize) < comps.len();
-            let adj = prior_adjust(nm, depth[k]) + if entered_home { 15 } else { 0 };
-            prior[k] = (prior[p] as i32 + adj).clamp(-100, 60) as i8;
-        }
         drop((names, name_off, name_len));
+        kind.truncate(n);
+        parent.truncate(n);
+        enc.truncate(n);
+        mtime.truncate(n);
+        Index::in_memory(Laid { ent_name, unames, uoff, kind, parent, enc, mtime, blocks }, event_id, synced_at, home)
+    }
 
-        // Parent is stored as which entries start a block of children (see
-        // `parent`), and per block, in entry order, its dir.
-        let (dir_start, dir_len): (Vec<u32>, Vec<u32>) = blocks.iter().map(|b| (b.1, b.2)).unzip();
-        drop(blocks);
-        let mut starts: Vec<u32> = (0..d as u32).filter(|&k| dir_len[k as usize] > 0).collect();
-        starts.sort_unstable_by_key(|&k| dir_start[k as usize]);
-        let nblocks = starts.len() + 1;
-        // Sizes, mtimes and the per-dir arrays go in `Runs`.
-        let dir_parent: Vec<u32> = dir_entry.iter().map(|&e| parent[e as usize]).collect();
-        let runs: [&[u32]; 7] = [&enc, &mtime[..n], &dir_entry, &dir_start, &dir_len, &end, &dir_parent];
-        let shapes = runs.map(run_shapes);
-        let run_words = shapes.each_ref().map(|s| s.iter().map(|r| r.1 as usize).sum());
-        // Name offsets in u16s past a u32 per group of names: 32 a group
-        // unless names so long that its span overflows a u16.
-        let shift = (0..=5).rev().find(|&s| soff.chunks(1 << s).all(|c| c[c.len() - 1] - c[0] <= u16::MAX as u32)).unwrap();
+    pub(crate) fn in_memory(laid: Laid, event_id: u64, synced_at: u32, home: &[u8]) -> Index {
+        let mut map = None;
+        laid.write(event_id, synced_at, home, &mut map).expect("anon map");
+        Index::from_map(map.unwrap().make_read_only().unwrap()).unwrap()
+    }
 
-        // Write the blob, freeing each array once its last reader is done:
-        // the build's peak is here, the blob beside the arrays it copies.
-        let (off, total) = layout(&section_lens(n, d, u, stored.len(), nblocks, shift, run_words));
-        let mut m = MmapMut::map_anon(total).expect("anon map");
-        let at = |s: Sec| off[s as usize]..;
-        let put = |m: &mut [u8], v: &[u8]| m[..v.len()].copy_from_slice(v);
-        put(&mut m[at(Sec::NameBits)], as_bytes(&ubits));
-        drop(ubits);
-        put(&mut m[at(Sec::NameBase)], as_bytes(&soff.iter().step_by(1 << shift).copied().collect::<Vec<_>>()));
-        put(&mut m[at(Sec::NameOff)], as_bytes(&soff.iter().enumerate().map(|(k, &o)| (o - soff[k >> shift << shift]) as u16).collect::<Vec<_>>()));
-        put(&mut m[at(Sec::Names)], &stored);
-        put_bits(&mut m[at(Sec::EntName)], ent_name.iter().copied(), width(u));
-        put_bits(&mut m[at(Sec::Kind)], kind[..n].iter().map(|&k| k as u32), 4);
-        let mut bits = vec![0u64; n.div_ceil(64)];
-        for s in std::iter::once(0).chain(starts.iter().map(|&k| dir_start[k as usize])) {
-            bits[s as usize / 64] |= 1 << (s % 64);
+    /// (Finder2) `laid` written to `path` as it's worked out, a section at a
+    /// time, so it's never all in memory: a new file, in the old one's place
+    /// once it's all there. An error (a full disk, say) leaves the old one.
+    pub(crate) fn save_laid(laid: Laid, event_id: u64, synced_at: u32, home: &[u8], path: &Path) -> std::io::Result<()> {
+        let tmp = path.with_extension("tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        let done = laid.write(event_id, synced_at, home, &mut f).and_then(|()| f.sync_data()).and_then(|()| std::fs::rename(&tmp, path));
+        if done.is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
-        let rank: Vec<u32> = bits.iter().scan(0, |c, w| Some(std::mem::replace(c, *c + w.count_ones()))).collect();
-        put(&mut m[at(Sec::Parent)], as_bytes(&bits));
-        put(&mut m[at(Sec::ParentRank)], as_bytes(&rank));
-        put_bits(&mut m[at(Sec::ParentMap)], std::iter::once(0).chain(starts.iter().copied()), width(d));
-        drop((bits, rank, starts));
-        put_runs(&mut m[at(Sec::Size)], &enc, &shapes[0]);
-        put_runs(&mut m[at(Sec::Mtime)], &mtime[..n], &shapes[1]);
-        put(&mut m[at(Sec::Zones)], as_bytes(&zones(&kind[..n], &enc, &mtime[..n])));
-        drop((kind, enc, mtime));
-        put_runs(&mut m[at(Sec::DirEntry)], &dir_entry, &shapes[2]);
-        put_runs(&mut m[at(Sec::DirStart)], &dir_start, &shapes[3]);
-        put_runs(&mut m[at(Sec::DirLen)], &dir_len, &shapes[4]);
-        put_runs(&mut m[at(Sec::DirEnd)], &end, &shapes[5]);
-        put_runs(&mut m[at(Sec::DirParent)], &dir_parent, &shapes[6]);
-        put(&mut m[at(Sec::DirPrior)], as_bytes(&prior));
-        drop((dir_entry, dir_start, dir_len, end, dir_parent, shapes));
-        // Each name's entries best location prior first (then ascending): a
-        // search visiting them can stop at the first that cannot make it.
-        ne.par_sort_unstable_by_key(|&e| (ent_name[e as usize], std::cmp::Reverse(prior[parent[e as usize] as usize]), e));
-        put_bits(&mut m[at(Sec::NameEntsOff)], ne_off.iter().copied(), width(n + 1));
-        put_bits(&mut m[at(Sec::NameEnts)], ne.iter().copied(), width(n));
-        drop((ne_off, ne));
-        let mut name_prior = vec![i8::MIN; u];
-        for (i, &k) in ent_name.iter().enumerate().skip(1) {
-            name_prior[k as usize] = name_prior[k as usize].max(prior[parent[i] as usize]);
-        }
-        put(&mut m[at(Sec::NamePrior)], as_bytes(&name_prior));
-        let info: Vec<NameInfo> =
-            (0..u).into_par_iter().map(|k| NameInfo::of(&unames[uoff[k] as usize..uoff[k + 1] as usize], name_prior[k])).collect();
-        put(&mut m[at(Sec::NameInfo)], as_bytes(&info));
-        let (table, slots) = ext_slots(&unames, &uoff);
-        put(&mut m[at(Sec::NameExt)], &slots);
-        put(&mut m[at(Sec::Exts)], as_bytes(&table));
-        let f: Vec<u64> =
-            [n, d, u, stored.len(), event_id as usize, synced_at as usize, nblocks, shift].into_iter().chain(run_words).map(|v| v as u64).collect();
-        m[..HDR].copy_from_slice(&header(MAGIC, &f));
-        Index::from_map(m.make_read_only().unwrap()).unwrap()
+        done
     }
 
     fn from_map(map: Mmap) -> Option<Index> {
@@ -963,6 +834,248 @@ impl Index {
         self.top_prior();
         self.by_key();
         self.memo_plan();
+    }
+}
+
+/// (Finder2) Where an index is written: memory, or a file.
+pub(crate) trait Out {
+    /// How big it will be (zeros, until they're written over).
+    fn size(&mut self, total: usize) -> std::io::Result<()>;
+    fn put(&mut self, at: usize, v: &[u8]) -> std::io::Result<()>;
+}
+
+impl Out for Option<MmapMut> {
+    fn size(&mut self, total: usize) -> std::io::Result<()> {
+        *self = Some(MmapMut::map_anon(total)?);
+        Ok(())
+    }
+
+    fn put(&mut self, at: usize, v: &[u8]) -> std::io::Result<()> {
+        self.as_mut().expect("sized first")[at..][..v.len()].copy_from_slice(v);
+        Ok(())
+    }
+}
+
+impl Out for std::fs::File {
+    fn size(&mut self, total: usize) -> std::io::Result<()> {
+        self.set_len(total as u64)
+    }
+
+    fn put(&mut self, at: usize, v: &[u8]) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(self, v, at as u64)
+    }
+}
+
+/// (Finder2) Every entry laid out: blocks in depth-first order, each sorted
+/// by name, names interned in entry order. What the rest of an index is
+/// worked out from (`write`): by `Index::build` from listings, by
+/// `Live::lay_out` from the index as it is.
+#[derive(Default)]
+pub(crate) struct Laid {
+    /// Per entry: its name's id, kind, parent's entry, size (`enc_size`)
+    /// and mtime.
+    pub ent_name: Vec<u32>,
+    pub kind: Vec<u8>,
+    pub parent: Vec<u32>,
+    pub enc: Vec<u32>,
+    pub mtime: Vec<u32>,
+    /// The distinct names, end to end, and where each starts (and the last
+    /// ends).
+    pub unames: Vec<u8>,
+    pub uoff: Vec<u32>,
+    /// Per folder: its entry, and its children's first and how many.
+    pub blocks: Vec<(u32, u32, u32)>,
+}
+
+impl Laid {
+    pub fn with_capacity(n: usize, d: usize) -> Laid {
+        Laid {
+            ent_name: Vec::with_capacity(n),
+            kind: Vec::with_capacity(n),
+            parent: Vec::with_capacity(n),
+            enc: Vec::with_capacity(n),
+            mtime: Vec::with_capacity(n),
+            blocks: Vec::with_capacity(d),
+            ..Default::default()
+        }
+    }
+
+    /// Add the next entry; that entry.
+    pub fn push(&mut self, name: u32, kind: u8, parent: u32, enc: u32, mtime: u32) -> u32 {
+        self.ent_name.push(name);
+        self.kind.push(kind);
+        self.parent.push(parent);
+        self.enc.push(enc);
+        self.mtime.push(mtime);
+        self.kind.len() as u32 - 1
+    }
+
+    /// Work out the rest and write it all to `out`.
+    fn write(self, event_id: u64, synced_at: u32, home: &[u8], out: &mut impl Out) -> std::io::Result<()> {
+        let Laid { ent_name, kind, mut parent, enc, mtime, unames, uoff, mut blocks } = self;
+        let (n, u) = (ent_name.len(), uoff.len() - 1);
+        let name = |k: usize| &unames[uoff[k] as usize..uoff[k + 1] as usize];
+        blocks.sort_unstable();
+        let d = blocks.len();
+        let mut dir_of = vec![NONE; n];
+        for (k, b) in blocks.iter().enumerate() {
+            dir_of[b.0 as usize] = k as u32;
+        }
+        parent.par_iter_mut().for_each(|p| *p = dir_of[*p as usize]);
+        parent[0] = 0;
+        drop(dir_of);
+
+        // The names as stored: hash-like runs packed (see `pack_name`).
+        let (mut stored, mut soff) = (Vec::with_capacity(unames.len()), vec![0u32]);
+        for k in 0..u {
+            let nm = name(k);
+            if !pack_name(nm, &mut stored) {
+                stored.extend_from_slice(nm);
+            }
+            soff.push(stored.len() as u32);
+        }
+        let words = u.div_ceil(64);
+        // Each 64-name block's word of every bitmap, then transposed so each
+        // bitmap is contiguous.
+        let mut by_block = vec![0u64; words * NBITMAPS];
+        by_block.par_chunks_mut(NBITMAPS).enumerate().for_each(|(w, out)| {
+            for k in w * 64..(w * 64 + 64).min(u) {
+                for b in name_bitmaps(name(k)) {
+                    out[b] |= 1 << (k % 64);
+                }
+            }
+        });
+        let mut ubits = vec![0u64; words * NBITMAPS];
+        ubits.par_chunks_mut(words).enumerate().for_each(|(b, out)| {
+            for (w, o) in out.iter_mut().enumerate() {
+                *o = by_block[w * NBITMAPS + b];
+            }
+        });
+        drop(by_block);
+
+        // Subtree end: own block end, folded upward (children have larger ids).
+        let dir_entry: Vec<u32> = blocks.iter().map(|b| b.0).collect();
+        let mut end: Vec<u32> = blocks.iter().map(|b| b.1 + b.2).collect();
+        for k in (1..d).rev() {
+            let p = parent[dir_entry[k] as usize] as usize;
+            end[p] = end[p].max(end[k]);
+        }
+        let comps: Vec<&[u8]> = home.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
+        let mut prior = vec![0i8; d];
+        let mut depth = vec![0u8; d];
+        // How many leading components of `home` this dir's path matches;
+        // u8::MAX once it diverges.
+        let mut hm = vec![0u8; d];
+        for k in 1..d {
+            let e = dir_entry[k] as usize;
+            let p = parent[e] as usize;
+            let nm = name(ent_name[e] as usize);
+            depth[k] = depth[p].saturating_add(1);
+            hm[k] = match hm[p] {
+                u8::MAX => u8::MAX,
+                h if h as usize >= comps.len() => h,
+                h if comps[h as usize] == nm => h + 1,
+                _ => u8::MAX,
+            };
+            let entered_home = hm[k] as usize == comps.len() && (hm[p] as usize) < comps.len();
+            let adj = prior_adjust(nm, depth[k]) + if entered_home { 15 } else { 0 };
+            prior[k] = (prior[p] as i32 + adj).clamp(-100, 60) as i8;
+        }
+
+        // Parent is stored as which entries start a block of children (see
+        // `parent`), and per block, in entry order, its dir.
+        let (dir_start, dir_len): (Vec<u32>, Vec<u32>) = blocks.iter().map(|b| (b.1, b.2)).unzip();
+        drop(blocks);
+        let mut starts: Vec<u32> = (0..d as u32).filter(|&k| dir_len[k as usize] > 0).collect();
+        starts.sort_unstable_by_key(|&k| dir_start[k as usize]);
+        let nblocks = starts.len() + 1;
+        // Sizes, mtimes and the per-dir arrays go in `Runs`.
+        let dir_parent: Vec<u32> = dir_entry.iter().map(|&e| parent[e as usize]).collect();
+        let runs: [&[u32]; 7] = [&enc, &mtime[..n], &dir_entry, &dir_start, &dir_len, &end, &dir_parent];
+        let shapes = runs.map(run_shapes);
+        let run_words = shapes.each_ref().map(|s| s.iter().map(|r| r.1 as usize).sum());
+        // Name offsets in u16s past a u32 per group of names: 32 a group
+        // unless names so long that its span overflows a u16.
+        let shift = (0..=5).rev().find(|&s| soff.chunks(1 << s).all(|c| c[c.len() - 1] - c[0] <= u16::MAX as u32)).unwrap();
+
+        // Write the sections, freeing each array once its last reader is done.
+        let names_len = stored.len();
+        let lens = section_lens(n, d, u, names_len, nblocks, shift, run_words);
+        let (off, total) = layout(&lens);
+        out.size(total)?;
+        let mut put = |s: Sec, v: &[u8]| out.put(off[s as usize], v);
+        let bits = |s: Sec, v: &mut dyn Iterator<Item = u32>, w: u32| {
+            let mut b = vec![0u8; lens[s as usize]];
+            put_bits(&mut b, v, w);
+            b
+        };
+        let packed = |s: Sec, v: &[u32], k: usize| {
+            let mut b = vec![0u8; lens[s as usize]];
+            put_runs(&mut b, v, &shapes[k]);
+            b
+        };
+        put(Sec::NameBits, as_bytes(&ubits))?;
+        drop(ubits);
+        put(Sec::NameBase, as_bytes(&soff.iter().step_by(1 << shift).copied().collect::<Vec<_>>()))?;
+        put(Sec::NameOff, as_bytes(&soff.iter().enumerate().map(|(k, &o)| (o - soff[k >> shift << shift]) as u16).collect::<Vec<_>>()))?;
+        put(Sec::Names, &stored)?;
+        drop((soff, stored));
+        put(Sec::EntName, &bits(Sec::EntName, &mut ent_name.iter().copied(), width(u)))?;
+        put(Sec::Kind, &bits(Sec::Kind, &mut kind.iter().map(|&k| k as u32), 4))?;
+        let mut first = vec![0u64; n.div_ceil(64)];
+        for s in std::iter::once(0).chain(starts.iter().map(|&k| dir_start[k as usize])) {
+            first[s as usize / 64] |= 1 << (s % 64);
+        }
+        let rank: Vec<u32> = first.iter().scan(0, |c, w| Some(std::mem::replace(c, *c + w.count_ones()))).collect();
+        put(Sec::Parent, as_bytes(&first))?;
+        put(Sec::ParentRank, as_bytes(&rank))?;
+        put(Sec::ParentMap, &bits(Sec::ParentMap, &mut std::iter::once(0).chain(starts.iter().copied()), width(d)))?;
+        drop((first, rank, starts));
+        put(Sec::Size, &packed(Sec::Size, &enc, 0))?;
+        put(Sec::Mtime, &packed(Sec::Mtime, &mtime, 1))?;
+        put(Sec::Zones, as_bytes(&zones(&kind, &enc, &mtime)))?;
+        drop((kind, enc, mtime));
+        put(Sec::DirEntry, &packed(Sec::DirEntry, &dir_entry, 2))?;
+        put(Sec::DirStart, &packed(Sec::DirStart, &dir_start, 3))?;
+        put(Sec::DirLen, &packed(Sec::DirLen, &dir_len, 4))?;
+        put(Sec::DirEnd, &packed(Sec::DirEnd, &end, 5))?;
+        put(Sec::DirParent, &packed(Sec::DirParent, &dir_parent, 6))?;
+        put(Sec::DirPrior, as_bytes(&prior))?;
+        drop((dir_entry, dir_start, dir_len, end, dir_parent));
+        // Entries grouped by name (counting sort keeps them ascending).
+        let mut ne_off = vec![0u32; u + 1];
+        for &id in &ent_name {
+            ne_off[id as usize + 1] += 1;
+        }
+        for k in 0..u {
+            ne_off[k + 1] += ne_off[k];
+        }
+        let mut fill = ne_off[..u].to_vec();
+        let mut ne = vec![0u32; n];
+        for (i, &id) in ent_name.iter().enumerate() {
+            ne[fill[id as usize] as usize] = i as u32;
+            fill[id as usize] += 1;
+        }
+        drop(fill);
+        // Each name's entries best location prior first (then ascending): a
+        // search visiting them can stop at the first that cannot make it.
+        ne.par_sort_unstable_by_key(|&e| (ent_name[e as usize], std::cmp::Reverse(prior[parent[e as usize] as usize]), e));
+        put(Sec::NameEntsOff, &bits(Sec::NameEntsOff, &mut ne_off.iter().copied(), width(n + 1)))?;
+        put(Sec::NameEnts, &bits(Sec::NameEnts, &mut ne.iter().copied(), width(n)))?;
+        drop((ne_off, ne));
+        let mut name_prior = vec![i8::MIN; u];
+        for (i, &k) in ent_name.iter().enumerate().skip(1) {
+            name_prior[k as usize] = name_prior[k as usize].max(prior[parent[i] as usize]);
+        }
+        put(Sec::NamePrior, as_bytes(&name_prior))?;
+        let info: Vec<NameInfo> = (0..u).into_par_iter().map(|k| NameInfo::of(name(k), name_prior[k])).collect();
+        put(Sec::NameInfo, as_bytes(&info))?;
+        let (table, slots) = ext_slots(&unames, &uoff);
+        put(Sec::NameExt, &slots)?;
+        put(Sec::Exts, as_bytes(&table))?;
+        let f: Vec<u64> =
+            [n, d, u, names_len, event_id as usize, synced_at as usize, nblocks, shift].into_iter().chain(run_words).map(|v| v as u64).collect();
+        out.put(0, &header(MAGIC, &f))
     }
 }
 

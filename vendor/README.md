@@ -84,6 +84,12 @@ Changes from upstream:
   from another folder; and that folder isn't kept waiting for more.
 - `Engine::status` (`src/engine.rs`) never waits for the index: it's as it
   was last time while something writes to it.
+- `Live::lay_out` (`src/live.rs`) and `Index::save_laid` (`src/index.rs`):
+  a fold lays the new index out from the one in use, and writes it to the
+  file a section at a time. Upstream copied all of it out as listings
+  first, then built it in memory beside them (`Index::build`, still how a
+  crawl's is made). The file is the same to the byte (`follows_the_disk`
+  compares them).
 
 - `Git::changed` (`src/git.rs`): a change in a repo gets its status read
   only if it was asked for (`Git::load`, recorded in `Repo::asked`), not

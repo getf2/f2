@@ -6,7 +6,7 @@
 //! replaying history, duplicate events, and events that race a compaction
 //! are all harmless.
 
-use crate::index::{Fx, Index, enc_size};
+use crate::index::{Fx, Index, Laid, enc_size};
 use crate::walk::{self, FLAG_MOUNT, KIND_DIR, Listing, NONE, RawEnt, Within};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
@@ -585,6 +585,99 @@ impl Live {
         out
     }
 
+    /// (Finder2) Everything alive, laid out for a new index to be written
+    /// from. As `Index::build` lays out `to_listings`, to the byte, without
+    /// a copy of the whole index in listings first: the base has it nearly
+    /// so already. What's in the overlay is put in its place, by name.
+    pub(crate) fn lay_out<'a>(&'a self) -> Laid {
+        let base = &self.base;
+        // The overlay's names, and which of them the base has.
+        let name_at = |k: &[u8]| k.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+        let mut over: HashMap<&'a [u8], (u32, u32), Fx> = HashMap::with_hasher(Fx);
+        for k in self.over.keys() {
+            over.insert(&k[name_at(k)..], (NONE, NONE));
+        }
+        if !over.is_empty() {
+            for k in 0..base.u as u32 {
+                if let Some(o) = over.get_mut(&*base.uname(k)) {
+                    o.0 = k;
+                }
+            }
+        }
+        let mut names = Names { base, ids: vec![NONE; base.u], over, text: Vec::new(), off: vec![0] };
+        // The overlay's entries by the folder they're in: one of the base's
+        // (by dir id), or one of its own (by path). In name order, as the
+        // overlay is.
+        let mut in_base: HashMap<u32, Vec<(&'a [u8], &OEnt)>, Fx> = HashMap::with_hasher(Fx);
+        let mut in_over: HashMap<&'a [u8], Vec<(&'a [u8], &OEnt)>, Fx> = HashMap::with_hasher(Fx);
+        let mut buf = Vec::new();
+        let mut last: Option<(&[u8], Option<u32>)> = None;
+        for (k, o) in &self.over {
+            let cut = name_at(k).saturating_sub(1);
+            let parent: &[u8] = if cut == 0 { b"/" } else { &k[..cut] };
+            // (Most follow one from the same folder.)
+            let d = match last {
+                Some((p, d)) if p == parent => d,
+                _ => self.base_alive(parent).and_then(|e| {
+                    // (`lookup` takes "/A" for "/a", if there's no "/A".)
+                    base.path(e as usize, &mut buf);
+                    if buf == parent { base.dir_of(e) } else { None }
+                }),
+            };
+            last = Some((parent, d));
+            match d {
+                Some(d) => in_base.entry(d).or_default().push((k, o)),
+                None => in_over.entry(parent).or_default().push((k, o)),
+            }
+        }
+
+        let mut l = Laid::with_capacity(base.n - self.dead_count + self.over.len(), base.d);
+        let root = names.base(base.ent_name(0));
+        l.push(root, KIND_DIR, 0, 0, 0);
+        // Folders whose children come next: their entry, and where from.
+        let mut stack = vec![(0u32, Folder::Base(0))];
+        let mut kids = Vec::new();
+        while let Some((e, folder)) = stack.pop() {
+            let start = l.kind.len();
+            let added = match folder {
+                Folder::Base(d) => in_base.get(&d),
+                Folder::Over(path) => in_over.get(path),
+            };
+            let mut added = added.map_or(&[][..], |v| v).iter().peekable();
+            let add = |l: &mut Laid, names: &mut Names, kids: &mut Vec<_>, &(k, o): &(&'a [u8], &OEnt)| {
+                let at = l.push(names.over(&k[name_at(k)..]), o.kind, e, enc_size(o.size), o.mtime);
+                if o.kind & 3 == KIND_DIR && o.kind & FLAG_MOUNT == 0 {
+                    kids.push((at, Folder::Over(k)));
+                }
+            };
+            if let Folder::Base(d) = folder {
+                let children = base.children(d);
+                // Its folders' ids follow one another, in entry order.
+                let mut next = base.dirs_before(children.start as u32);
+                for c in children {
+                    let dir = (next < base.d && base.dir_entry(next) as usize == c).then_some(next as u32);
+                    next += dir.is_some() as usize;
+                    if self.is_dead(c as u32) {
+                        continue;
+                    }
+                    if added.peek().is_some() {
+                        let name = base.name(c);
+                        while let Some(o) = added.next_if(|(k, _)| k[name_at(k)..] < *name) {
+                            add(&mut l, &mut names, &mut kids, o);
+                        }
+                    }
+                    let at = l.push(names.base(base.ent_name(c)), base.kind(c), e, base.size_raw(c), base.mtime(c));
+                    kids.extend(dir.map(|d| (at, Folder::Base(d))));
+                }
+            }
+            added.for_each(|o| add(&mut l, &mut names, &mut kids, o));
+            l.blocks.push((e, start as u32, (l.kind.len() - start) as u32));
+            stack.extend(kids.drain(..).rev());
+        }
+        (l.unames, l.uoff) = (names.text, names.off);
+        l
+    }
+
     /// Everything alive, as listings for Index::build.
     pub fn to_listings(&self) -> Vec<Listing> {
         let mut by_parent: HashMap<&[u8], Vec<(&[u8], OEnt)>> = HashMap::new();
@@ -633,6 +726,54 @@ impl Live {
             out.push(l);
         }
         out
+    }
+}
+
+/// A folder being laid out: one of the base's, or one in the overlay.
+enum Folder<'a> {
+    Base(u32),
+    Over(&'a [u8]),
+}
+
+/// Names for a `Laid`, each given an id the first time it's asked for.
+struct Names<'a> {
+    base: &'a Index,
+    /// Per name of the base: its id, or NONE so far.
+    ids: Vec<u32>,
+    /// The overlay's names: the base's id for one it has too, else NONE;
+    /// and the id given to one it hasn't.
+    over: HashMap<&'a [u8], (u32, u32), Fx>,
+    text: Vec<u8>,
+    off: Vec<u32>,
+}
+
+impl<'a> Names<'a> {
+    fn add(text: &mut Vec<u8>, off: &mut Vec<u32>, name: &[u8]) -> u32 {
+        text.extend_from_slice(name);
+        off.push(text.len() as u32);
+        off.len() as u32 - 2
+    }
+
+    /// The base's name `k`.
+    fn base(&mut self, k: u32) -> u32 {
+        let id = &mut self.ids[k as usize];
+        if *id == NONE {
+            *id = Names::add(&mut self.text, &mut self.off, &self.base.uname(k));
+        }
+        *id
+    }
+
+    /// One of the overlay's.
+    fn over(&mut self, name: &[u8]) -> u32 {
+        let (base, id) = self.over.get_mut(name).expect("one of the overlay's");
+        if *base != NONE {
+            let k = *base;
+            return self.base(k);
+        }
+        if *id == NONE {
+            *id = Names::add(&mut self.text, &mut self.off, name);
+        }
+        *id
     }
 }
 
@@ -859,15 +1000,24 @@ pub(crate) mod tests {
                 live.apply(f);
             }
             assert_eq!(alive(&live, &root), alive(&Live::new(base_for(&root)), &root), "round {round}");
+            // Laid out as it is, the index is the one its listings make.
+            let saved = d.with_extension("index");
+            Index::save_laid(live.lay_out(), 7, 9, &root, &saved).unwrap();
+            let built = d.with_extension("built");
+            Index::build(live.to_listings(), 7, 9, &root).save(&built).unwrap();
+            assert!(std::fs::read(&saved).unwrap() == std::fs::read(&built).unwrap(), "round {round}");
             // Now and then, folded into the base.
             if roll(15) == 0 {
                 let seen = std::mem::take(&mut live.seen);
-                live = Live::new(Index::build(live.to_listings(), 0, 0, b""));
+                live = Live::new(Index::load(&saved).unwrap());
                 live.seen = seen;
             }
         }
         assert!(swaps >= 10, "{swaps}");
         let _ = std::fs::remove_dir_all(&d);
+        for made in ["index", "built"] {
+            let _ = std::fs::remove_file(d.with_extension(made));
+        }
     }
 
     /// A folder swapped for another of the same name, the one they're in

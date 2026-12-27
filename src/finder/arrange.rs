@@ -113,6 +113,13 @@ fn slot_of(x: f32, y: f32, w: f32, h: f32) -> (i32, i32) {
     (((x - GRID_PADDING) / w).round() as i32, ((y - 8.) / h).round() as i32)
 }
 
+impl Backdrop {
+    /// Its picture, to let go of its texture (its tab's closing).
+    pub(super) fn into_picture(self) -> Option<Arc<RenderImage>> {
+        self.picture.map(|(image, _)| image)
+    }
+}
+
 impl Finder {
     /// Where the folder's icons go and what's behind them (see `load`).
     /// A folder made to be seen a certain way, with no view of F2's kept
@@ -121,7 +128,7 @@ impl Finder {
     /// the main thread.
     pub(super) fn read_layout(&mut self, cx: &mut Context<Self>) {
         if let Some((old, _)) = self.backdrop.take().and_then(|b| b.picture) {
-            cx.drop_image(old, None);
+            crate::icons::free(vec![old], cx);
         }
         if self.virtual_folder.is_some() {
             (self.placed, self.free) = (HashMap::new(), false);
@@ -166,7 +173,8 @@ impl Finder {
                 .await;
             this.update(cx, |this, cx| {
                 if let (Some((image, size, light)), Some(backdrop)) = (read, this.backdrop.as_mut().filter(|_| this.cwd == dir)) {
-                    backdrop.picture = Some((Arc::new(image), size));
+                    let before = backdrop.picture.replace((Arc::new(image), size));
+                    crate::icons::free(before.into_iter().map(|(image, _)| image).collect(), cx);
                     backdrop.label = light.map(label_over).or(backdrop.label);
                     cx.notify();
                 }

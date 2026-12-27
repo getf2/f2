@@ -25,8 +25,9 @@ Search is [fsearch](https://github.com/noahdunnagan/fsearch), linked in
     off the main thread: undo, Put Back, Delete Immediately), `dnd` and
     `motion` (drag and drop).
 - `src/listing.rs` the item model; `src/fileops.rs` file operations;
-  `src/icons.rs` icons and thumbnails; `src/info.rs` Get Info;
-  `src/style.rs` Finder's look; `src/archives.rs` archives as folders;
+  `src/icons.rs` icons and thumbnails (and `free`, for any picture that's
+  done with: the window keeps its texture otherwise); `src/info.rs` Get
+  Info; `src/style.rs` Finder's look; `src/archives.rs` archives as folders;
   `src/disk_images.rs` disk images (attached, and shown as laid out for
   Finder), `src/finder/install.rs` an image's app installed;
   `src/tools.rs` the terminal and editor.

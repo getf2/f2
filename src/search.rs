@@ -30,6 +30,46 @@ pub struct Search {
     /// Folders the index doesn't hold, listed for searches in them (see
     /// `listed`), and when each was last searched.
     listed: std::sync::Mutex<Vec<(Arc<fsearch::Listed>, Instant)>>,
+    /// Who's told of changes on disk (see `on_change`).
+    listeners: Arc<Listeners>,
+}
+
+type Told = Arc<dyn Fn(&Path, bool) + Send + Sync>;
+
+/// Those told of changes on disk, each by its number, and the next one's.
+/// (The engine can't be asked to stop telling: it tells these, once.)
+#[derive(Default)]
+struct Listeners(std::sync::Mutex<(u64, Vec<(u64, Told)>)>);
+
+impl Listeners {
+    fn add(self: &Arc<Self>, f: Told) -> Listening {
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        list.0 += 1;
+        let id = list.0;
+        list.1.push((id, f));
+        Listening { id, among: self.clone() }
+    }
+
+    fn tell(&self, changes: &[(&[u8], bool)]) {
+        let told: Vec<Told> = self.0.lock().unwrap_or_else(|e| e.into_inner()).1.iter().map(|(_, f)| f.clone()).collect();
+        for f in told {
+            for (dir, deep) in changes {
+                f(Path::new(std::ffi::OsStr::from_bytes(dir)), *deep);
+            }
+        }
+    }
+}
+
+/// Being told of changes on disk: till this is dropped.
+pub struct Listening {
+    id: u64,
+    among: Arc<Listeners>,
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.among.0.lock().unwrap_or_else(|e| e.into_inner()).1.retain(|(id, _)| *id != self.id);
+    }
 }
 
 /// A folder listed for searches in it (see `Search::listed`) is searched
@@ -119,8 +159,11 @@ impl Search {
         let git = Git::new(&home);
         let watching = git.clone();
         engine.on_change(move |dirs| watching.changed(dirs));
+        let listeners = Arc::new(Listeners::default());
+        let telling = listeners.clone();
+        engine.on_change(move |dirs| telling.tell(dirs));
         let frecency = Frecency::load(crate::settings::data_dir().join("frecency"));
-        Ok(Search { engine, home, dir, git, frecency, listed: Default::default() })
+        Ok(Search { engine, home, dir, git, frecency, listed: Default::default(), listeners })
     }
 
     /// Quick Open (⌘P): anything on the Mac by name, what you've worked on
@@ -411,14 +454,11 @@ impl Search {
     }
 
     /// Calls `f` with each folder a batch of disk changes touched (and
-    /// whether everything below it may have changed too). Runs on fsearch's
-    /// thread, so keep it quick.
-    pub fn on_change(&self, f: impl Fn(&Path, bool) + Send + Sync + 'static) {
-        self.engine.on_change(move |changes| {
-            for (dir, deep) in changes {
-                f(Path::new(std::ffi::OsStr::from_bytes(dir)), *deep);
-            }
-        });
+    /// whether everything below it may have changed too), till what it
+    /// returns is dropped. Runs on fsearch's thread, so keep it quick.
+    #[must_use]
+    pub fn on_change(&self, f: impl Fn(&Path, bool) + Send + Sync + 'static) -> Listening {
+        self.listeners.add(Arc::new(f))
     }
 }
 
@@ -712,9 +752,31 @@ fn holds_all(live: &Live, dir: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
+
+    use super::Listeners;
+
+    #[test]
+    fn told_of_changes_until_dropped() {
+        let listeners = Arc::new(Listeners::default());
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hear = |who: &'static str| {
+            let heard = heard.clone();
+            listeners.add(Arc::new(move |dir: &Path, deep| heard.lock().unwrap().push((who, dir.to_path_buf(), deep))))
+        };
+        let (a, b) = (hear("a"), hear("b"));
+        listeners.tell(&[(b"/x", false), (b"/y", true)]);
+        drop(a);
+        listeners.tell(&[(b"/z", false)]);
+        drop(b);
+        listeners.tell(&[(b"/w", false)]);
+        let said: Vec<(&str, PathBuf, bool)> = std::mem::take(&mut *heard.lock().unwrap());
+        assert_eq!(said, [("a", "/x".into(), false), ("a", "/y".into(), true), ("b", "/x".into(), false), ("b", "/y".into(), true), ("b", "/z".into(), false)]);
+        assert!(listeners.0.lock().unwrap().1.is_empty());
+    }
 
     #[test]
     fn what_the_index_holds() {

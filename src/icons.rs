@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use gpui::RenderImage;
+use gpui::{App, RenderImage};
 
 use crate::listing::Entry;
 use crate::macos;
@@ -17,6 +17,8 @@ use crate::macos;
 const WORKERS: usize = 4;
 /// Per-file images kept in memory (thumbnails, folder and app icons).
 const MAX_BYTES: usize = 256 << 20;
+/// And for a tab that isn't the one shown: about a screenful.
+const MAX_BYTES_HIDDEN: usize = 32 << 20;
 /// Extensions whose files never had a thumbnail stop asking after this many.
 const GIVE_UP_AFTER: u32 = 3;
 /// Requests waiting; past this the oldest (scrolled away by now) are dropped.
@@ -78,6 +80,16 @@ fn queue() -> &'static Queue {
 pub struct Shown {
     pub image: Arc<RenderImage>,
     pub thumbnail: bool,
+}
+
+/// Let go of these images' textures, in every window. (Once what's going on
+/// is done: the window it's in can't be reached till then, and would keep
+/// them.) One still held elsewhere, by a drag say, is only put back when
+/// it's next drawn.
+pub fn free(images: Vec<Arc<RenderImage>>, cx: &mut App) {
+    if !images.is_empty() {
+        cx.defer(move |cx| images.into_iter().for_each(|image| cx.drop_image(image, None)));
+    }
 }
 
 pub struct Icons {
@@ -189,26 +201,61 @@ impl Icons {
             return Vec::new();
         };
         let size = image.as_bytes(0).map_or(0, <[u8]>::len);
+        // (Asked for twice, its icon changed meanwhile: the first goes.)
+        let mut gone = match self.files.get(&key) {
+            Some(Slot::Ready(_)) => self.take(|k| *k == key),
+            _ => Vec::new(),
+        };
         self.files.insert(key.clone(), Slot::Ready(Arc::new(image)));
         self.order.push_back((key, size));
         self.bytes += size;
+        gone.extend(self.trim());
+        gone
+    }
 
-        let mut evicted = Vec::new();
+    /// Take out the oldest per-file images past the budget.
+    fn trim(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut gone = Vec::new();
         while self.bytes > self.max
             && let Some((key, size)) = self.order.pop_front()
         {
             self.bytes -= size;
             if let Some(Slot::Ready(image)) = self.files.remove(&key) {
-                evicted.push(image);
+                gone.push(image);
             }
         }
-        evicted
+        gone
     }
 
-    /// Look this item's images up again (its icon changed).
-    pub fn forget(&mut self, path: &Path) {
-        self.files.retain(|key, _| key.path != path);
-        self.order.retain(|(key, _)| key.path != path);
+    /// Whether they're of a tab that's shown: one that isn't keeps less.
+    /// Returns the images that go, as [`Icons::finish`] does.
+    pub fn set_shown(&mut self, shown: bool) -> Vec<Arc<RenderImage>> {
+        self.max = if shown { MAX_BYTES } else { MAX_BYTES_HIDDEN };
+        self.trim()
+    }
+
+    /// Look this item's images up again (its icon changed). Returns those
+    /// it had, as [`Icons::finish`] does.
+    pub fn forget(&mut self, path: &Path) -> Vec<Arc<RenderImage>> {
+        self.take(|key| key.path == path)
+    }
+
+    /// Take out the per-file images (and the requests) of these.
+    fn take(&mut self, which: impl Fn(&Key) -> bool) -> Vec<Arc<RenderImage>> {
+        let bytes = &mut self.bytes;
+        self.order.retain(|(key, size)| {
+            let goes = which(key);
+            *bytes -= if goes { *size } else { 0 };
+            !goes
+        });
+        self.files.extract_if(|key, _| which(key)).filter_map(|(_, slot)| if let Slot::Ready(image) = slot { Some(image) } else { None }).collect()
+    }
+
+    /// Take out every image, the types' too (its tab's closing).
+    pub fn take_all(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut gone = self.take(|_| true);
+        gone.extend(self.types.drain().filter_map(|(_, image)| image));
+        gone
     }
 
     /// Drop requests not started yet (the folder changed): they'll be asked
@@ -261,5 +308,55 @@ fn work() {
             What::Thumbnail => macos::thumbnail(&key.path, key.px),
         };
         let _ = reply.unbounded_send(Done { key, image });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image of `kb` kilobytes, as a worker hands it over.
+    fn done(name: &str, kb: u32) -> Done {
+        let key = Key { path: PathBuf::from(name), what: What::Icon, px: 32, mtime: 0, tint: 0 };
+        let pixels = image::RgbaImage::new(16, 16 * kb);
+        Done { key, image: Some(RenderImage::new(vec![image::Frame::new(pixels)])) }
+    }
+
+    fn held(icons: &Icons) -> usize {
+        icons.files.values().filter(|slot| matches!(slot, Slot::Ready(_))).count()
+    }
+
+    #[test]
+    fn kept_to_a_budget() {
+        let (mut icons, _rx) = Icons::with_limit(100 << 10);
+        assert!(icons.finish(done("a", 40)).is_empty());
+        assert!(icons.finish(done("b", 40)).is_empty());
+        assert_eq!(icons.finish(done("c", 40)).len(), 1, "the oldest goes, to be let go of");
+        assert_eq!((held(&icons), icons.bytes), (2, 80 << 10));
+
+        // Its icon changed: what it took is given back.
+        assert_eq!(icons.forget(Path::new("b")).len(), 1);
+        assert_eq!((held(&icons), icons.bytes), (1, 40 << 10));
+        assert!(icons.forget(Path::new("b")).is_empty());
+
+        // Read twice: the first isn't lost track of.
+        assert_eq!(icons.finish(done("c", 20)).len(), 1);
+        assert_eq!((held(&icons), icons.order.len(), icons.bytes), (1, 1, 20 << 10));
+
+        assert_eq!(icons.take_all().len(), 1);
+        assert_eq!((held(&icons), icons.order.len(), icons.bytes), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_hidden_tab_keeps_less() {
+        let (mut icons, _rx) = Icons::new();
+        for i in 0..20 {
+            assert!(icons.finish(done(&i.to_string(), 4 << 10)).is_empty());
+        }
+        let gone = icons.set_shown(false);
+        assert_eq!((gone.len(), held(&icons)), (12, 8), "the newest 32 MB stay");
+        assert!(icons.files.contains_key(&done("19", 1).key) && !icons.files.contains_key(&done("0", 1).key));
+        assert!(icons.set_shown(true).is_empty());
+        assert!(icons.finish(done("x", 4 << 10)).is_empty(), "shown again: room for more");
     }
 }

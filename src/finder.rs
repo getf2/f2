@@ -290,6 +290,10 @@ pub struct Finder {
     notice_task: Task<()>,
     timing: SharedString,
     title_dirty: bool,
+    /// Whether it's the tab shown in its pane (see `set_shown`).
+    shown: bool,
+    /// Being told of changes on disk (see `watch_disk`).
+    listening: Option<crate::search::Listening>,
     /// A server being connected to, shown meanwhile (see `servers`).
     connecting: Option<servers::Connecting>,
     next_connect: u64,
@@ -361,6 +365,15 @@ impl Finder {
             cx.observe(&around, |this, _, cx| {
                 this.show_disks(cx);
                 cx.notify();
+            }),
+            // Closed: its pictures' textures go (they're the window's, and
+            // would stay as long as it does).
+            cx.on_release(|this, cx| {
+                this.drop_sheet(cx);
+                let mut images = this.icons.take_all();
+                images.extend(this.peeks.take_all());
+                images.extend(this.backdrop.take().and_then(arrange::Backdrop::into_picture));
+                icons::free(images, cx);
             }),
         ];
 
@@ -455,6 +468,8 @@ impl Finder {
             notice_task: Task::ready(()),
             timing: "".into(),
             title_dirty: true,
+            shown: true,
+            listening: None,
             connecting: None,
             next_connect: 0,
             list_task: Task::ready(()),
@@ -489,9 +504,25 @@ impl Finder {
 
     /// Its tab was switched to (or its window opened).
     pub fn became_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_shown(true, cx);
         window.focus(&self.focus, cx);
         self.title_dirty = true;
         cx.notify();
+    }
+
+    /// Whether it's the tab shown in its pane: one that isn't keeps few of
+    /// its pictures, and none of its previews' (both read again as they're
+    /// drawn).
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        let mut images = self.icons.set_shown(shown);
+        if !shown {
+            images.extend(self.peeks.take_all());
+        }
+        icons::free(images, cx);
     }
 
     /// The folder shown.
@@ -785,7 +816,7 @@ impl Finder {
             // (What waited to be selected was in the folder left behind.)
             self.pending_select.retain(|p| p.starts_with(&dir));
             self.error = None;
-            self.overlay = None;
+            self.drop_sheet(cx);
             self.renaming = None;
             self.preview_info = None;
             self.icons.forget_queued();
@@ -1597,7 +1628,7 @@ impl Finder {
             self.resolve(None, cx);
         } else if self.renaming.is_some() {
             self.finish_rename(false, window, cx);
-        } else if self.overlay.take().is_some() {
+        } else if self.drop_sheet(cx) {
             window.focus(&self.focus, cx);
             cx.notify();
         } else if self.search_tips {
@@ -1660,11 +1691,8 @@ impl Finder {
                     batch.push(done);
                 }
                 let alive = this.update(cx, |this, cx| {
-                    for done in batch {
-                        for evicted in this.icons.finish(done) {
-                            cx.drop_image(evicted, None);
-                        }
-                    }
+                    let evicted = batch.into_iter().flat_map(|done| this.icons.finish(done)).collect();
+                    icons::free(evicted, cx);
                     cx.notify();
                 });
                 if alive.is_err() {
@@ -1681,9 +1709,10 @@ impl Finder {
     fn watch_disk(&mut self, cx: &mut Context<Self>) {
         let Some(search) = self.search.clone() else { return };
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<(PathBuf, bool)>();
-        search.on_change(move |dir, deep| {
+        // (Closed, it isn't told any more, and what's below ends.)
+        self.listening = Some(search.on_change(move |dir, deep| {
             let _ = tx.unbounded_send((dir.to_path_buf(), deep));
-        });
+        }));
         cx.spawn(async move |this, cx| {
             while let Some(first) = rx.next().await {
                 // Coalesce a burst into one refresh. Search results refresh

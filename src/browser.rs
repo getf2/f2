@@ -513,6 +513,19 @@ impl Browser {
         pane.active = ix.min(pane.tabs.len().saturating_sub(1));
         let tab = pane.current();
         tab.update(cx, |finder, cx| finder.became_active(window, cx));
+        // Each tab's told whether it's the one shown: on the next turn, as
+        // the one that asked for this (a folder in a new tab) is mid-update.
+        cx.spawn(async move |this, cx| {
+            this.update(cx, |this, cx| {
+                for pane in [Some(&this.left), this.right.as_ref()].into_iter().flatten() {
+                    for (at, tab) in pane.tabs.iter().enumerate() {
+                        tab.update(cx, |finder, cx| finder.set_shown(at == pane.active, cx));
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 

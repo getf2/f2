@@ -244,9 +244,7 @@ impl Finder {
     fn redraw_preview(&mut self, cx: &mut Context<Self>) {
         let Some(Sheet::Customize(c)) = &mut self.overlay else { return };
         let old = std::mem::replace(&mut c.shown, preview(c.color, c.mark.as_ref()));
-        if let Some(old) = old {
-            cx.drop_image(old, None);
-        }
+        crate::icons::free(old.into_iter().collect(), cx);
         cx.notify();
     }
 
@@ -260,15 +258,23 @@ impl Finder {
         self.redraw_preview(cx);
     }
 
+    /// Put away the sheet that's up, whichever it is (its preview's texture
+    /// let go of, if it's this one). Whether there was one.
+    pub(super) fn drop_sheet(&mut self, cx: &mut App) -> bool {
+        let sheet = self.overlay.take();
+        if let Some(Sheet::Customize(c)) = &sheet {
+            crate::icons::free(c.shown.iter().cloned().collect(), cx);
+        }
+        sheet.is_some()
+    }
+
     /// Done (or Return): the color and the symbol or emoji, on each folder.
     pub(super) fn finish_customize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Sheet::Customize(c)) = self.overlay.take() else { return };
         window.focus(&self.focus, cx);
         cx.notify();
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("f2-folder-preview-{}", std::process::id())));
-        if let Some(shown) = c.shown.clone() {
-            cx.drop_image(shown, None);
-        }
+        crate::icons::free(c.shown.iter().cloned().collect(), cx);
         let (color_changed, mark_changed) = (c.color != c.was.0, c.mark != c.was.1);
         for folder in &c.folders {
             if color_changed {
@@ -285,7 +291,7 @@ impl Finder {
                 if let Err(e) = set_mark(folder, c.mark.as_ref()) {
                     return self.show_notice(format!("Couldn't customize “{}”: {e}", folder.file_name().unwrap_or_default().to_string_lossy()), cx);
                 }
-                self.icons.forget(folder);
+                crate::icons::free(self.icons.forget(folder), cx);
             }
         }
         if color_changed || mark_changed {

@@ -65,3 +65,24 @@ Changes from upstream:
 To move to a newer fsearch: copy its `src/`, `Cargo.toml`, `LICENSE` and
 `README.md` here, apply the changes above again, and update the rev in
 `Cargo.toml` and this file.
+
+## accesskit_macos
+
+[accesskit_macos](https://github.com/AccessKit/accesskit) 0.26.3 (MIT or
+Apache-2.0, see `accesskit_macos/LICENSE-MIT` and `LICENSE.chromium`), used
+by GPUI in place of the one on crates.io through `[patch]` in `Cargo.toml`.
+
+Changes from upstream, all in `src/subclass.rs`:
+
+- [AccessKit #835](https://github.com/AccessKit/accesskit/pull/835), which
+  upstream has from 0.27.2 on: as a window closes, its content view keeps
+  AccessKit's class if something observes the view. On Macs with a Touch Bar
+  AppKit does, and putting the old class back removed its observer from
+  under it: F2 crashed in `-[_NSTouchBarFinderObservation invalidate]`.
+- A view that's observed before AccessKit gets to it keeps its class: its
+  window works, but isn't read out by VoiceOver. #835 panics there, which in
+  F2 would be a crash as a window opens (GPUI shows it first).
+
+To be dropped once GPUI uses accesskit_macos 0.27.2 or newer
+([zed-industries/gpui#163](https://github.com/zed-industries/gpui/issues/163)):
+check first whether the panic can still happen then.

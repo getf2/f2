@@ -48,6 +48,11 @@ debug = false
 [patch."https://github.com/noahdunnagan/fsearch"]
 fsearch = { path = "vendor/fsearch" }
 
+# GPUI's accessibility, plus AccessKit's fix for a crash on Macs with a Touch
+# Bar as a window closes: see vendor/README.md.
+[patch.crates-io]
+accesskit_macos = { path = "vendor/accesskit_macos" }
+
 # fsearch computes `b - a` eagerly in `(a < b).then_some(...)` (query.rs),
 # which underflows harmlessly in release but panics with debug checks.
 [profile.dev.package.fsearch]

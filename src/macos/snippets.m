@@ -62,6 +62,28 @@ static void heard(NSEvent *event) {
     }
 }
 
+// The monitors of keys and clicks, made or taken away.
+static void monitors(bool on) {
+    if (on && !key_monitor) {
+        key_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent *event) { heard(event); }];
+        own_key_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+            heard(event);
+            return event;
+        }];
+        NSEventMask clicks = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown;
+        mouse_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:clicks handler:^(__unused NSEvent *event) { forget(); }];
+        own_mouse_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:clicks handler:^NSEvent *(NSEvent *event) {
+            forget();
+            return event;
+        }];
+    } else if (!on && key_monitor) {
+        for (id monitor in @[key_monitor, own_key_monitor, mouse_monitor, own_mouse_monitor]) {
+            [NSEvent removeMonitor:monitor];
+        }
+        key_monitor = own_key_monitor = mouse_monitor = own_mouse_monitor = nil;
+    }
+}
+
 // Listen for these keywords (one a line; none: stop listening), calling
 // `on_match` with the index of the one typed, on the main thread.
 void nf_snippets_watch(const char *list, void (*on_match)(int32_t index)) {
@@ -81,24 +103,21 @@ void nf_snippets_watch(const char *list, void (*on_match)(int32_t index)) {
         if (!typed) {
             typed = [NSMutableString string];
         }
-        if (any && !key_monitor) {
-            key_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent *event) { heard(event); }];
-            own_key_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
-                heard(event);
-                return event;
+        monitors(any);
+        // (System Settings left: Accessibility may have been turned off and
+        // on again there, and monitors from before may hear nothing.)
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidDeactivateApplicationNotification
+                                                                        object:nil
+                                                                         queue:NSOperationQueue.mainQueue
+                                                                    usingBlock:^(NSNotification *note) {
+                NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
+                if (!key_monitor || ![app.bundleIdentifier isEqualToString:@"com.apple.systempreferences"]) return;
+                monitors(false);
+                monitors(true);
             }];
-            NSEventMask clicks = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown;
-            mouse_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:clicks handler:^(__unused NSEvent *event) { forget(); }];
-            own_mouse_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:clicks handler:^NSEvent *(NSEvent *event) {
-                forget();
-                return event;
-            }];
-        } else if (!any && key_monitor) {
-            for (id monitor in @[key_monitor, own_key_monitor, mouse_monitor, own_mouse_monitor]) {
-                [NSEvent removeMonitor:monitor];
-            }
-            key_monitor = own_key_monitor = mouse_monitor = own_mouse_monitor = nil;
-        }
+        });
     });
 }
 

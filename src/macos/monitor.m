@@ -181,8 +181,21 @@ static NSImage *memory_stick(NSColor *color) {
                    }];
 }
 
-// A symbol, kept if it's black (a template's, as nearly always): macOS has
-// the item drawn again and again, for each screen's menu bar.
+// The item's fonts (the numbers', and the network's two lines'), and the
+// room each one's widest number takes: kept, as macOS has the item drawn
+// again and again, for each screen's menu bar.
+static NSFont *barFont, *barSmallFont;
+static CGFloat barRoom, barSmallRoom;
+
+static void bar_fonts(void) {
+    if (barFont) return;
+    barFont = digits(12, NSFontWeightRegular);
+    barSmallFont = digits(9, NSFontWeightMedium);
+    barRoom = text_width(@"100%", barFont);
+    barSmallRoom = text_width(@"99.9 MB/s", barSmallFont);
+}
+
+// A symbol, kept too if it's black (a template's, as nearly always).
 static NSImage *bar_symbol(NSString *name, CGFloat size, NSColor *color) {
     static NSMutableDictionary<NSString *, NSImage *> *kept;
     NSImage *(^drawn)(void) = ^{ return [name isEqual:kMemoryStick] ? memory_stick(color) : symbol(name, size, color); };
@@ -233,9 +246,9 @@ static CGFloat bar_part(NSString *name, const Past *past, double now, NSColor *c
         x += kBarGauge + 4;
     }
     if (monitorLook.numbers) {
-        NSFont *font = digits(12, NSFontWeightRegular);
-        if (draw) draw_text(monitorLooked ? percent(now) : @"–", x, middle, font, color);
-        x += text_width(@"100%", font);
+        bar_fonts();
+        if (draw) draw_text(monitorLooked ? percent(now) : @"–", x, middle, barFont, color);
+        x += barRoom;
     } else {
         x -= 4;
     }
@@ -244,15 +257,16 @@ static CGFloat bar_part(NSString *name, const Past *past, double now, NSColor *c
 
 // The network's: what's going up over what's coming down.
 static CGFloat bar_network(NSColor *color, CGFloat x, bool draw) {
-    NSFont *font = digits(9, NSFontWeightMedium);
-    CGFloat arrow = 9, room = text_width(@"99.9 MB/s", font);
+    bar_fonts();
+    NSFont *font = barSmallFont;
+    CGFloat arrow = 9;
     if (draw) {
         draw_text(@"↑", x, kBarHeight - 4, font, color);
         draw_text(@"↓", x, 4, font, color);
         draw_text(rate(monitorNow.up), x + arrow, kBarHeight - 4, font, color);
         draw_text(rate(monitorNow.down), x + arrow, 4, font, color);
     }
-    return arrow + room;
+    return arrow + barSmallRoom;
 }
 
 // All of it in a row, `memory` in its own color. How wide it is.

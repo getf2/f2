@@ -102,12 +102,13 @@ pub fn init(cx: &mut App) {
     })
     .detach();
     let mut listening: Option<(Vec<Snippet>, bool)> = None;
-    let mut listen = move |cx: &mut App| {
+    Settings::follow(cx, move |cx| {
         let s = Settings::get(cx);
         let trusted = macos::accessibility(false);
         let wanted: Vec<Snippet> = if s.snippet_expansion { s.snippets.clone() } else { Vec::new() };
+        let waits = !trusted && wanted.iter().any(|s| !s.keyword.trim().is_empty());
         if listening.as_ref() == Some(&(wanted.clone(), trusted)) {
-            return;
+            return waits;
         }
         // (Afresh once trusted: monitors made before may hear nothing.)
         if listening.as_ref().is_some_and(|(_, was)| !was && trusted) {
@@ -117,19 +118,8 @@ pub fn init(cx: &mut App) {
         *LISTENING.lock().unwrap() = wanted.clone();
         macos::snippets_watch(&keywords, on_match);
         listening = Some((wanted, trusted));
-    };
-    listen(cx);
-    let listen = std::rc::Rc::new(std::cell::RefCell::new(listen));
-    let again = listen.clone();
-    cx.observe_global::<Settings>(move |cx| (again.borrow_mut())(cx)).detach();
-    // (Accessibility may be allowed later: looked at now and then.)
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(Duration::from_secs(5)).await;
-            cx.update(|cx| (listen.borrow_mut())(cx));
-        }
-    })
-    .detach();
+        waits
+    });
 }
 
 /// Those matching `query` (lowercase), best first: by name, or by keyword.

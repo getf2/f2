@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
 use crate::fileops::Progress;
@@ -486,6 +486,8 @@ fn walkdir(path: &Path) -> Vec<(PathBuf, bool, u64)> {
 /// Files opened from servers, kept watching: saved here, they go back
 /// (see `watch`). Their stand-in, and its time when last in step.
 static OPENED: Mutex<Vec<(PathBuf, SystemTime)>> = Mutex::new(Vec::new());
+/// Told as one's added: there's nothing to look at till the first is.
+static ADDED: Condvar = Condvar::new();
 
 /// Watch an opened file (just fetched): saved, it goes back to the server.
 pub fn opened(local: &Path) {
@@ -493,6 +495,12 @@ pub fn opened(local: &Path) {
     let mut opened = OPENED.lock().unwrap();
     opened.retain(|(p, _)| p != local);
     opened.push((local.to_path_buf(), time));
+    ADDED.notify_all();
+}
+
+/// Those watched, waiting for the first.
+fn watched() -> Vec<(PathBuf, SystemTime)> {
+    ADDED.wait_while(OPENED.lock().unwrap(), |opened| opened.is_empty()).unwrap().clone()
 }
 
 /// What happened to a file saved back: its stand-in, and an error if it
@@ -509,7 +517,7 @@ pub fn watch(told: impl Fn(Saved) + Send + 'static) {
             let mut seen: HashMap<PathBuf, SystemTime> = HashMap::new();
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                let files: Vec<(PathBuf, SystemTime)> = OPENED.lock().unwrap().clone();
+                let files = watched();
                 for (local, synced) in files {
                     let Ok(now) = std::fs::metadata(&local).and_then(|m| m.modified()) else { continue };
                     if now == synced {
@@ -663,6 +671,18 @@ mod tests {
         read_hosts(&dir.join(".ssh/config"), &dir, &mut out, 0);
         assert_eq!(out, ["pi", "box", "nas", "web"]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn saves_looked_for_once_one_is_opened() {
+        let looking = std::thread::spawn(watched);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!looking.is_finished(), "nothing opened: nothing to look at");
+        let file = std::env::temp_dir().join(format!("f2-opened-{}", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        opened(&file);
+        assert!(looking.join().unwrap().iter().any(|(path, _)| *path == file));
+        let _ = std::fs::remove_file(&file);
     }
 
     /// The terminal's script logs in, in the folder (its name quoted: a

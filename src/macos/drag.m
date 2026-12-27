@@ -1,12 +1,13 @@
 // Dragging windows with keys held, as Linux's window managers do: with
 // them held, a press anywhere in a window and a drag moves it; a press in
 // its outer fifth (a side, or a corner) sizes it from there. The window's
-// raised, as a click would. An event tap on a thread of its own (presses,
-// drags and letting go of the left button: nothing else, and nothing kept
-// while the keys aren't held), what's under the pointer from the window
-// server (no waiting on the app there), and Accessibility moving it on a
-// queue, the latest place only. Points from the main screen's top left,
-// y down.
+// raised, as a click would. An event tap on a thread of its own hears the
+// left button's presses (nothing else, and nothing kept while the keys
+// aren't held); a second one, off till a drag of ours starts, the drag and
+// letting go, so other apps' drags never wait on F2. What's under the
+// pointer is from the window server (no waiting on the app there), and
+// Accessibility moves it on a queue, the latest place only. Points from
+// the main screen's top left, y down.
 
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
@@ -18,17 +19,18 @@ extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *out);
 enum { LEFT = 1, RIGHT = 2, TOP = 4, BOTTOM = 8 };
 static const CGEventFlags KEYS = kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand;
 
-static CFMachPortRef dragTap;
+static CFMachPortRef dragTap;   // presses
+static CFMachPortRef dragMoves; // the drag's moves and letting go
 static _Atomic CGEventFlags dragKeys;
 static dispatch_queue_t dragQueue;
 
-// The tap's thread's: the drag going on.
+// The taps' thread's: the drag going on.
 static bool dragging;
 static CGPoint dragFrom;
 static CGRect dragStart;
 static int dragEdges;
 
-// Where it's wanted next (the tap's thread sets it, the queue takes it).
+// Where it's wanted next (the taps' thread sets it, the queue takes it).
 static os_unfair_lock dragLock = OS_UNFAIR_LOCK_INIT;
 static CGRect dragWanted;
 static bool dragPending;
@@ -263,38 +265,63 @@ static void drag_want(CGRect to) {
     if (!queued) dispatch_async(dragQueue, ^{ drag_apply(); });
 }
 
-static CGEventRef drag_event(__unused CGEventTapProxy proxy, CGEventType type, CGEventRef event, __unused void *info) {
+// The drag's over, if one was on. (Its tap's turned off a moment later,
+// once the event it's answering is: letting go of it isn't the app's to
+// see either.)
+static void drag_over(void) {
+    if (!dragging) return;
+    dragging = false;
+    dispatch_async(dragQueue, ^{ drag_end(); });
+    CFRunLoopPerformBlock(CFRunLoopGetCurrent(), kCFRunLoopCommonModes, ^{
+      if (!dragging) CGEventTapEnable(dragMoves, false);
+    });
+}
+
+// The left button pressed, in any app.
+static CGEventRef drag_pressed(__unused CGEventTapProxy proxy, CGEventType type, CGEventRef event, __unused void *info) {
+    CGEventFlags keys = atomic_load(&dragKeys);
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (atomic_load(&dragKeys)) CGEventTapEnable(dragTap, true);
+        if (keys) CGEventTapEnable(dragTap, true);
         return event;
     }
+    // (One still on: its letting go never came.)
+    drag_over();
+    if (!keys || (CGEventGetFlags(event) & KEYS) != keys) return event;
     CGPoint at = CGEventGetLocation(event);
-    if (type == kCGEventLeftMouseDown) {
-        CGEventFlags keys = atomic_load(&dragKeys);
-        if (dragging) {
-            dragging = false;
-            dispatch_async(dragQueue, ^{ drag_end(); });
-        }
-        if (!keys || (CGEventGetFlags(event) & KEYS) != keys) return event;
-        pid_t pid = 0;
-        CGWindowID number = 0;
-        CGRect bounds;
-        if (!window_at(at, &pid, &number, &bounds)) return event;
-        int edges = edges_at(at, bounds);
-        dragging = true;
-        dragFrom = at;
-        dragStart = bounds;
-        dragEdges = edges;
-        dispatch_async(dragQueue, ^{ drag_begin(pid, number, at, edges); });
-        return NULL;
-    }
-    // (The rest of a drag of ours: the app never saw it start.)
+    pid_t pid = 0;
+    CGWindowID number = 0;
+    CGRect bounds;
+    if (!window_at(at, &pid, &number, &bounds)) return event;
+    // (On before this press is answered: macOS keeps what comes after it
+    // till then, so the first move's heard. If it won't go on, the press is
+    // the app's: kept, the app would get a drag it never saw start.)
+    CGEventTapEnable(dragMoves, true);
+    if (!CGEventTapIsEnabled(dragMoves)) return event;
+    int edges = edges_at(at, bounds);
+    dragging = true;
+    dragFrom = at;
+    dragStart = bounds;
+    dragEdges = edges;
+    dispatch_async(dragQueue, ^{ drag_begin(pid, number, at, edges); });
+    return NULL;
+}
+
+// The rest of a drag of ours: the app never saw it start.
+static CGEventRef drag_moved(__unused CGEventTapProxy proxy, CGEventType type, CGEventRef event, __unused void *info) {
     if (!dragging) return event;
-    drag_want(dragged_to(at));
-    if (type == kCGEventLeftMouseUp) {
-        dragging = false;
-        dispatch_async(dragQueue, ^{ drag_end(); });
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        // (On again; let go of meanwhile, it's over.)
+        CGEventTapEnable(dragMoves, true);
+        if (!CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, kCGMouseButtonLeft)) drag_over();
+        return event;
     }
+    // (Turned off in Settings meanwhile.)
+    if (!atomic_load(&dragKeys)) {
+        drag_over();
+        return event;
+    }
+    drag_want(dragged_to(CGEventGetLocation(event)));
+    if (type == kCGEventLeftMouseUp) drag_over();
     return NULL;
 }
 
@@ -311,15 +338,26 @@ bool nf_window_drag(uint64_t keys) {
         return true;
     }
     if (!AXIsProcessTrusted()) return false;
-    CGEventMask mask = CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventLeftMouseDragged) | CGEventMaskBit(kCGEventLeftMouseUp);
-    CFMachPortRef tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, drag_event, NULL);
-    if (!tap) return false;
+    // (The second made now, not as a drag starts: that's too slow.)
+    CFMachPortRef moves = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                           CGEventMaskBit(kCGEventLeftMouseDragged) | CGEventMaskBit(kCGEventLeftMouseUp), drag_moved, NULL);
+    if (!moves) return false;
+    CGEventTapEnable(moves, false);
+    CFMachPortRef tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, CGEventMaskBit(kCGEventLeftMouseDown), drag_pressed, NULL);
+    if (!tap) {
+        CFMachPortInvalidate(moves);
+        CFRelease(moves);
+        return false;
+    }
+    dragMoves = moves;
     dragTap = tap;
     dragQueue = dispatch_queue_create("f2.window-drag", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     NSThread *thread = [[NSThread alloc] initWithBlock:^{
-      CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
-      CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
-      CFRelease(source);
+      for (int i = 0; i < 2; i++) {
+          CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, i ? moves : tap, 0);
+          CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+          CFRelease(source);
+      }
       CGEventTapEnable(tap, true);
       CFRunLoopRun();
     }];

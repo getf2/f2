@@ -101,6 +101,7 @@ mod world_time;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 
@@ -130,7 +131,51 @@ pub fn raise(handle: AnyWindowHandle, cx: &mut App) -> bool {
     true
 }
 
+/// Set up once the first window's drawn, one after the other (it draws, and
+/// takes keys, in between). Only what a window can do without for a moment:
+/// till a menu item's action is there, the item's gray.
+const REST: [fn(&mut App); 18] = [
+    // (The menu bar item first: with no window, it's all there is of F2.)
+    status_item::install,
+    about::init,
+    reports::init,
+    takeover::watch_finder,
+    continuity::init,
+    clips::init,
+    windows::drag,
+    snippets::init,
+    dictation::init,
+    typing::init,
+    notch::init,
+    monitor::init,
+    watch_servers,
+    tidy::watch_desktop,
+    rules::watch,
+    |_| quick_actions::warm(),
+    // (Quick Look's panel made once F2's up: the first look of the session
+    // isn't the slow one.)
+    |cx| {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            cx.update(|_| macos::quicklook_warm());
+        })
+        .detach();
+    },
+    // (F2_SETTINGS=terminal: Settings open at launch, at that section, for
+    // trying it in a test copy.)
+    |cx| {
+        if let Ok(section) = std::env::var("F2_SETTINGS") {
+            settings_window::open_at(&section, cx);
+        }
+    },
+];
+
+/// How long `REST` waits for the first window to be drawn: it isn't while
+/// it's behind others, or the screen's off.
+const DRAWN_BY: Duration = Duration::from_millis(300);
+
 fn main() {
+    let started = Instant::now();
     // An extension's JavaScript host (see `extensions`): only that, then out.
     if std::env::var_os("F2_EXTENSION_HOST").is_some() {
         std::process::exit(macos::js_host());
@@ -195,7 +240,6 @@ fn main() {
         cx.set_global(browser::Shared { search });
         finder::bind_keys(cx);
         browser::init(cx);
-        quick_actions::warm();
         // (⌘W closes a tab in a browser window: this is for Get Info and
         // Settings. A binding without a context would outrank the tab's.)
         // ⌘Q closes the windows but keeps Finder2 running, as Finder is:
@@ -226,62 +270,25 @@ fn main() {
         // (With no window to take it, as when F2 starts in the menu bar: Quick
         // Open from the File menu all the same.)
         cx.on_action(|_: &finder::QuickOpen, cx| quick_panel::show(None, cx));
-        // (Quick Look's panel made once F2's up: the first look of the
-        // session isn't the slow one.)
-        cx.spawn(async move |cx| {
-            cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
-            cx.update(|_| macos::quicklook_warm());
-        })
-        .detach();
         cx.on_action(|_: &ShowWelcome, cx| onboarding::open(cx));
-        about::init(cx);
         menus::set(cx);
         // (Once every key's bound: Finder's kept, Settings' changes over them.)
         keymap::init(cx);
-        status_item::install(cx);
-        takeover::watch_finder(cx);
-        reports::init(cx);
+        // The shortcuts for any app, and what they open. (Before the window,
+        // whose own keys open Quick Open and the notch's terminal too; and in
+        // this order: of two that want the same keys, the first gets them.)
         hotkeys::init(cx);
         keyboard::init(cx);
         quick_panel::init(cx);
         shots::init(cx);
-        continuity::init(cx);
-        clips::init(cx);
         windows::init(cx);
-        snippets::init(cx);
-        dictation::init(cx);
-        typing::init(cx);
-        notch::init(cx);
         terminal::init(cx);
-        monitor::init(cx);
-    // (F2_SETTINGS=terminal: Settings open at launch, at that section, for
-    // trying it in a test copy.)
-    if let Ok(section) = std::env::var("F2_SETTINGS") {
-        cx.defer(move |cx| settings_window::open_at(&section, cx));
-    }
         // Servers over SSH: ssh asks for passwords in F2's dialog (F2 run
-        // again, see the top of `main`), and files opened from a server go
-        // back when they're saved.
+        // again, see the top of `main`).
         sftp::set_askpass(std::env::current_exe().ok());
-        let (saved_tx, mut saved) = futures::channel::mpsc::unbounded::<remote::Saved>();
-        remote::watch(move |s| {
-            let _ = saved_tx.unbounded_send(s);
-        });
-        cx.spawn(async move |cx| {
-            while let Some((path, result)) = saved.next().await {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let server = remote::here(&path).map(|h| h.server).unwrap_or_default();
-                let message = match result {
-                    Ok(()) => format!("Saved “{name}” to {server}."),
-                    Err(e) => format!("Couldn't save “{name}” to {server}: {e}"),
-                };
-                cx.update(|cx| browser::notice(message, cx));
-            }
-        })
-        .detach();
+        // (Before a window can look inside an archive: it clears away what's
+        // half unpacked.)
         std::thread::spawn(archives::tidy);
-        tidy::watch_desktop(cx);
-        rules::watch(cx);
         // Frames kept for drawing, as Settings say (and when they change).
         let mut lean = None;
         let mut drawing = move |cx: &mut App| {
@@ -331,7 +338,44 @@ fn main() {
         if shown {
             cx.activate(true);
         }
+
+        // The rest once that's on screen; with no window, right away.
+        let (drawn, on_screen) = futures::channel::oneshot::channel();
+        if let Some(window) = cx.windows().last() {
+            window.update(cx, |_, window, _| window.on_next_frame(move |_, _| _ = drawn.send(()))).ok();
+        }
+        cx.spawn(async move |cx| {
+            let late = cx.background_executor().timer(DRAWN_BY);
+            futures::future::select(on_screen, late).await;
+            let up = started.elapsed();
+            for set_up in REST {
+                cx.update(set_up);
+                cx.background_executor().timer(Duration::from_millis(1)).await;
+            }
+            eprintln!("up after {} ms, the rest set up {} ms later", up.as_millis(), (started.elapsed() - up).as_millis());
+        })
+        .detach();
     });
+}
+
+/// Files opened from a server go back when they're saved (see `remote`).
+fn watch_servers(cx: &mut App) {
+    let (saved_tx, mut saved) = futures::channel::mpsc::unbounded::<remote::Saved>();
+    remote::watch(move |s| {
+        let _ = saved_tx.unbounded_send(s);
+    });
+    cx.spawn(async move |cx| {
+        while let Some((path, result)) = saved.next().await {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let server = remote::here(&path).map(|h| h.server).unwrap_or_default();
+            let message = match result {
+                Ok(()) => format!("Saved “{name}” to {server}."),
+                Err(e) => format!("Couldn't save “{name}” to {server}: {e}"),
+            };
+            cx.update(|cx| browser::notice(message, cx));
+        }
+    })
+    .detach();
 }
 
 /// macOS's malloc keeps the small blocks it frees dirty: what the search

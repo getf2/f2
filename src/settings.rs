@@ -3,11 +3,15 @@
 //! the window's frame, recent servers and folders. Kept as JSON in
 //! `~/Library/Application Support/F2/settings.json`.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use gpui::{App, Global};
+use futures::channel::mpsc::Receiver;
+use gpui::{App, Global, Task};
 use serde::{Deserialize, Serialize};
 
 use crate::listing::SortKey;
@@ -896,6 +900,44 @@ impl Settings {
         if SAVER.changed(cx.global::<Settings>().clone()) {
             cx.background_executor().spawn(async { SAVER.save(&file()) }).detach();
         }
+    }
+
+    /// Do `apply` now, and again each time the settings change. While it
+    /// says it's waiting (for Accessibility to be allowed, which macOS
+    /// doesn't tell), every 5 seconds too.
+    pub fn follow(cx: &mut App, apply: impl FnMut(&mut App) -> bool + 'static) {
+        let apply = Rc::new(RefCell::new(apply));
+        let mut waiting: Option<Task<()>> = None;
+        let mut go = move |cx: &mut App| {
+            let waits = (apply.borrow_mut())(cx);
+            // (The one before, if there was one, stops.)
+            drop(waiting.take());
+            if waits {
+                let apply = apply.clone();
+                waiting = Some(cx.spawn(async move |cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(5)).await;
+                        if !cx.update(|cx| (apply.borrow_mut())(cx)) {
+                            break;
+                        }
+                    }
+                }));
+            }
+        };
+        go(cx);
+        cx.observe_global::<Settings>(go).detach();
+    }
+
+    /// Told when the settings change (once, for several changes at once):
+    /// for what has nothing to do till it's turned on.
+    pub fn changes(cx: &mut App) -> Receiver<()> {
+        let (mut tx, rx) = futures::channel::mpsc::channel(0);
+        cx.observe_global::<Settings>(move |_| {
+            // (Full: there's one it hasn't got to yet.)
+            let _ = tx.try_send(());
+        })
+        .detach();
+        rx
     }
 
     /// How `dir` is shown: as it was last, else the default.

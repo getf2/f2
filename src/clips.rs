@@ -263,10 +263,32 @@ pub fn blocked() -> Option<&'static str> {
 
 /// Keep the history (as Settings say), from now on.
 pub fn init(cx: &mut App) {
-    let apply = |cx: &mut App| {
+    let looking = std::thread::Builder::new()
+        .name("clipboard".into())
+        .spawn(|| {
+            loop {
+                // (Off: till it's turned on.)
+                if !ON.load(Ordering::SeqCst) {
+                    std::thread::park();
+                    continue;
+                }
+                if !PAUSED.load(Ordering::SeqCst) && blocked().is_none() {
+                    let count = macos::pasteboard_count();
+                    if SEEN.swap(count, Ordering::SeqCst) != count {
+                        take();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        })
+        .ok();
+    let apply = move |cx: &mut App| {
         let s = Settings::get(cx);
         ON.store(s.clipboard_history, Ordering::SeqCst);
         KEEP.store(s.clipboard_keep.max(10), Ordering::SeqCst);
+        if let Some(looking) = &looking {
+            looking.thread().unpark();
+        }
     };
     apply(cx);
     cx.observe_global::<Settings>(apply).detach();
@@ -277,20 +299,6 @@ pub fn init(cx: &mut App) {
             std::thread::sleep(Duration::from_secs(20));
             if ON.load(Ordering::SeqCst) {
                 read_unread();
-            }
-        })
-        .ok();
-    std::thread::Builder::new()
-        .name("clipboard".into())
-        .spawn(|| {
-            loop {
-                if ON.load(Ordering::SeqCst) && !PAUSED.load(Ordering::SeqCst) && blocked().is_none() {
-                    let count = macos::pasteboard_count();
-                    if SEEN.swap(count, Ordering::SeqCst) != count {
-                        take();
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(500));
             }
         })
         .ok();

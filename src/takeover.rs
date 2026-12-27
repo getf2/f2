@@ -54,31 +54,42 @@ const CLOSELY: Duration = Duration::from_millis(1500);
 /// Dock icon's Recents, as a new window). F2's window comes up over it
 /// first, then it's closed behind, so nothing's gone missing in between.
 /// Each window is looked at once, so AirDrop's, which stays, or one F2 may
-/// not close (no permission), is left be.
+/// not close (no permission), is left be. With it off, or another app in
+/// front, there's nothing to look at till that changes.
 pub fn watch_finder(cx: &mut App) {
     let (tx, mut forward) = futures::channel::mpsc::unbounded();
     if FORWARD.set(tx).is_ok() {
         macos::on_finder_forward(finder_came_forward);
     }
+    let mut changes = Settings::changes(cx);
     cx.spawn(async move |cx| {
         let mut seen: HashSet<u32> = HashSet::new();
         let mut tried: HashSet<i64> = HashSet::new();
         let mut closely_until = Instant::now();
+        let mut away = false;
         loop {
-            let on = cx.update(|cx| Settings::get(cx).take_finder_windows);
-            if !on {
-                seen.clear();
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                continue;
-            }
-            // Now and then; every frame for a moment after Finder comes
-            // forward, when its window's about to show.
-            let wait = if Instant::now() < closely_until { Duration::from_millis(16) } else { Duration::from_millis(150) };
-            let timer = cx.background_executor().timer(wait);
-            if let Either::Right(_) = futures::future::select(timer, forward.next()).await {
+            // Now and then, while Finder's in front; every frame for a
+            // moment after it comes forward, when its window's about to show.
+            let closely = Instant::now() < closely_until;
+            let came = if away && !closely {
+                forward.next().await.is_some()
+            } else {
+                let timer = cx.background_executor().timer(Duration::from_millis(if closely { 16 } else { 150 }));
+                matches!(futures::future::select(timer, forward.next()).await, Either::Right(_))
+            };
+            if came {
                 closely_until = Instant::now() + CLOSELY;
             }
-            let Some(windows) = cx.background_executor().spawn(async { macos::front_finder_windows() }).await else { continue };
+            // (Asked after the wait, which can be a long one.)
+            if !cx.update(|cx| Settings::get(cx).take_finder_windows) {
+                seen.clear();
+                away = false;
+                changes.next().await;
+                continue;
+            }
+            let windows = cx.background_executor().spawn(async { macos::front_finder_windows() }).await;
+            away = windows.is_none();
+            let Some(windows) = windows else { continue };
             // (Forget the closed, so window numbers used again count anew.)
             seen.retain(|id| windows.contains(id));
             if windows.iter().all(|id| seen.contains(id)) {

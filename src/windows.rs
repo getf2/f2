@@ -360,34 +360,20 @@ pub fn init(cx: &mut App) {
     };
     register(cx);
     cx.observe_global::<Settings>(register).detach();
-    drag(cx);
 }
 
 /// Dragging windows with keys held (Settings' `window_drag`): from
 /// anywhere in one to move it, from near an edge or a corner to size it
-/// (see drag.m). Tried again now and then until Accessibility's allowed.
-fn drag(cx: &mut App) {
+/// (see drag.m), once Accessibility's allowed.
+pub fn drag(cx: &mut App) {
     let mut had: Option<u64> = None;
-    let mut want = move |cx: &mut App| {
+    Settings::follow(cx, move |cx| {
         let keys = Settings::get(cx).window_drag.flags();
-        if had == Some(keys) {
-            return;
-        }
-        if macos::window_drag(keys) {
+        if had != Some(keys) && macos::window_drag(keys) {
             had = Some(keys);
         }
-    };
-    want(cx);
-    let want = std::rc::Rc::new(std::cell::RefCell::new(want));
-    let again = want.clone();
-    cx.observe_global::<Settings>(move |cx| (again.borrow_mut())(cx)).detach();
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
-            cx.update(|cx| (want.borrow_mut())(cx));
-        }
-    })
-    .detach();
+        had != Some(keys)
+    });
 }
 
 /// A shortcut was pressed (see `hotkeys`).

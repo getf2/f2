@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures::StreamExt as _;
 use gpui::App;
 
 use crate::settings::Settings;
@@ -102,10 +103,13 @@ pub fn run(dir: &Path) -> io::Result<(Vec<(PathBuf, PathBuf)>, Vec<PathBuf>)> {
 /// The Desktop's screenshots, into its Screenshots folder, a little after
 /// they're taken (while Settings say so).
 pub fn watch_desktop(cx: &mut App) {
+    let mut changes = Settings::changes(cx);
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             if !cx.update(|cx| Settings::get(cx).shots.tidy_desktop) {
+                // (Till it's turned on.)
+                changes.next().await;
                 continue;
             }
             cx.background_executor()

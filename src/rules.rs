@@ -14,6 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures::StreamExt as _;
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
 
@@ -405,6 +406,7 @@ const AGAIN: Duration = Duration::from_secs(60);
 /// Run the rules that are on, now and then (see `AGAIN`).
 pub fn watch(cx: &mut App) {
     cx.set_global(Log::load());
+    let mut changes = Settings::changes(cx);
     cx.spawn(async move |cx| {
         let mut seen: HashMap<String, Seen> = HashMap::new();
         loop {
@@ -414,6 +416,8 @@ pub fn watch(cx: &mut App) {
                 (rules, cx.global::<Log>().spared.iter().cloned().collect::<HashSet<_>>())
             });
             if rules.is_empty() {
+                // (Till one's turned on.)
+                changes.next().await;
                 continue;
             }
             let (ran, kept) = cx

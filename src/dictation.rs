@@ -654,7 +654,18 @@ pub fn record(on: bool, cx: &mut App) {
     *RECORDER.lock().unwrap() = on.then(Recorder::default);
     STATUS.lock().unwrap().hint = None;
     crate::hotkeys::suspend(on);
-    listen(cx);
+    if listen(cx) {
+        // (Till it's allowed, or no longer recording.)
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                if !cx.update(listen) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
     cx.refresh_windows();
 }
 
@@ -663,8 +674,8 @@ pub fn recording() -> bool {
 }
 
 /// The tap on while there's a shortcut to hear (or one's being recorded),
-/// once Accessibility's allowed.
-fn listen(cx: &mut App) {
+/// once Accessibility's allowed: whether it's waiting for that.
+fn listen(cx: &mut App) -> bool {
     let s = &Settings::get(cx).dictation;
     let wanted = (s.on && Shortcut::parse(&s.shortcut).is_some()) || recording();
     let on = LISTENING.load(Ordering::SeqCst);
@@ -674,6 +685,7 @@ fn listen(cx: &mut App) {
         macos::dictation_listen(None);
         LISTENING.store(false, Ordering::SeqCst);
     }
+    wanted && !LISTENING.load(Ordering::SeqCst)
 }
 
 fn send(what: Do) {
@@ -895,7 +907,7 @@ pub fn init(cx: &mut App) {
     })
     .detach();
     let mut seen: Option<crate::settings::Dictation> = None;
-    let mut apply = move |cx: &mut App| {
+    Settings::follow(cx, move |cx| {
         let s = Settings::get(cx).dictation.clone();
         LANGUAGE.lock().unwrap().clone_from(&s.language);
         let shortcut = s.on.then(|| Shortcut::parse(&s.shortcut)).flatten();
@@ -912,7 +924,7 @@ pub fn init(cx: &mut App) {
         if cancel {
             send(Do::Cancel);
         }
-        listen(cx);
+        let waits = listen(cx);
         let before = seen.replace(s.clone());
         let newly = before.as_ref().is_none_or(|b| !b.on || b.language != s.language);
         if s.on && newly {
@@ -921,19 +933,8 @@ pub fn init(cx: &mut App) {
             }
             get_ready(s.language.clone(), cx);
         }
-    };
-    apply(cx);
-    let apply = std::rc::Rc::new(std::cell::RefCell::new(apply));
-    let again = apply.clone();
-    cx.observe_global::<Settings>(move |cx| (again.borrow_mut())(cx)).detach();
-    // (Accessibility may be allowed later: looked at now and then.)
-    cx.spawn(async move |cx| {
-        loop {
-            cx.background_executor().timer(Duration::from_secs(5)).await;
-            cx.update(|cx| (apply.borrow_mut())(cx));
-        }
-    })
-    .detach();
+        waits
+    });
     // (The languages, for Settings, once.)
     cx.spawn(async move |cx| {
         let (languages, here) = cx.background_executor().spawn(async { (engine().languages(), engine().resolve(None)) }).await;

@@ -19,6 +19,17 @@ export type Release = {
 
 export const RELEASES: Release[] = [
   {
+    version: '0.2.4',
+    date: '2026-12-27',
+    title: 'Steadier',
+    summary: 'Two fixes: F2 no longer crashes as a window closes on Macs with a Touch Bar, or freezes when Spotify stops answering.',
+    art: { paint: 'still-lake', y: '50%' },
+    fixed: [
+      'On a MacBook Pro with a Touch Bar, F2 could quit unexpectedly as a window closed.',
+      'With the notch on, F2 could freeze at the next song when Spotify or Music had stopped answering.',
+    ],
+  },
+  {
     version: '0.2.3',
     date: '2026-10-31',
     title: 'A clearer welcome',

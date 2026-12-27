@@ -37,10 +37,25 @@ const COMPACT_DEAD_SHARE: usize = 8;
 const SCAN_THREADS: usize = 8;
 const CONTENT_QUIET: Duration = Duration::from_secs(2);
 const CONTENT_MAX_WAIT: Duration = Duration::from_secs(300);
+/// (Finder2) How long changes wait to be applied together. Something on the
+/// disk always changes, most of it again and again (logs, browsers' state):
+/// over a minute here, applying each as it came took 286 wake-ups and read
+/// 190,000 entries, every 2 seconds 32 and 81,000. A search has them
+/// applied first (`Shared::catch_up`), and those who asked to be told
+/// (`Engine::on_change`) are told at once. A folder not listed lately
+/// doesn't wait either (see `live::Seen`).
+const BATCH: Duration = Duration::from_secs(2);
+/// For this long after a search, changes are applied as they come: there
+/// may be another, for each letter typed.
+const SEARCHING: Duration = Duration::from_secs(10);
+/// The most a search waits for that, and a reading of the index (folder
+/// sizes) that isn't typed for.
+const CATCH_UP: Duration = Duration::from_millis(20);
+const CATCH_UP_READING: Duration = Duration::from_millis(250);
 /// How often a follower checks whether it can take over or reload.
 const FOLLOW_EVERY: Duration = Duration::from_secs(10);
 /// Seconds before the last known-good moment that a relist also covers.
-const SYNC_MARGIN: u32 = 120;
+pub(crate) const SYNC_MARGIN: u32 = 120;
 /// How long FSEvents must go without dropping events before the gap is
 /// replayed: restarting mid-burst only drops more.
 const REPLAY_QUIET: Duration = Duration::from_secs(2);
@@ -77,7 +92,7 @@ pub struct Found {
     pub score: i32,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, Default, serde::Serialize)]
 pub struct Status {
     #[serde(skip)]
     pub ready: bool,
@@ -232,9 +247,25 @@ struct Shared {
     content_ready: AtomicBool,
     /// ...except in these folders, built first from their early indexes.
     content_early: Mutex<Vec<Vec<u8>>>,
+    /// (Finder2) Whether changes wait to be applied (see `BATCH`), told when
+    /// they have been; and that someone waits for them.
+    behind: (Mutex<Behind>, Condvar),
+    hurry: AtomicBool,
+    /// (Finder2) The last `Engine::status`, for when it can't be read.
+    status: Mutex<Status>,
     /// Told the folders of each batch of disk changes (`Engine::on_change`).
     #[allow(clippy::type_complexity)]
     on_change: RwLock<Vec<Box<dyn Fn(&[(&[u8], bool)]) + Send + Sync>>>,
+}
+
+/// What isn't applied yet: changes waiting for their batch, and batches
+/// applied that the content index hasn't looked at (`Shared::dirty`).
+#[derive(Default)]
+struct Behind {
+    waiting: bool,
+    /// Folders held back only while no one's searching (`QUIET_SHARE`).
+    held: bool,
+    unmarked: usize,
 }
 
 fn try_lock(f: &std::fs::File) -> bool {
@@ -266,6 +297,10 @@ fn search_pool() -> &'static rayon::ThreadPool {
 /// When a search last started (`now_ns`): a minute on, the search threads'
 /// kept blocks go back (`alloc::drain`) if the warmer didn't send them.
 static LAST_SEARCH: AtomicU64 = AtomicU64::new(0);
+
+/// (Finder2) When someone last searched (`now_ns`; not the content index
+/// going about its own work, which uses the search threads too).
+static SEARCHED: AtomicU64 = AtomicU64::new(0);
 
 fn pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
@@ -387,6 +422,9 @@ impl Engine {
             early: Mutex::new(Vec::new()),
             content_ready,
             content_early: Mutex::new(Vec::new()),
+            behind: Default::default(),
+            hurry: AtomicBool::new(false),
+            status: Default::default(),
             on_change: RwLock::new(Vec::new()),
         });
         if owner {
@@ -481,12 +519,15 @@ impl Engine {
     /// saved one loads). Changes wait while `f` runs, so keep it short.
     /// (Finder2: added for folder sizes.)
     pub fn with_live<R>(&self, f: impl FnOnce(&Live) -> R) -> Option<R> {
+        self.s.catch_up(CATCH_UP_READING, false, true);
         self.s.live.read().unwrap().as_ref().map(f)
     }
 
     /// Name search.
     pub fn search(&self, q: &Query) -> Result<Vec<Found>, String> {
         WARM_UNTIL.store(0, Ordering::Relaxed);
+        SEARCHED.store(now_ns(), Ordering::Relaxed);
+        self.s.catch_up(CATCH_UP, false, false);
         let (found, early) = self.s.with_names(q.scope.as_deref(), |live| found_in(live, q))?;
         self.s.index_first(early);
         Ok(found)
@@ -504,6 +545,8 @@ impl Engine {
     /// picked from the name index and read, for folders it doesn't cover).
     pub fn grep(&self, q: &Query, g: &Grep) -> Result<(GrepResult, bool), String> {
         WARM_UNTIL.store(0, Ordering::Relaxed);
+        SEARCHED.store(now_ns(), Ordering::Relaxed);
+        self.s.catch_up(CATCH_UP, true, false);
         let home = self.s.home.as_bytes();
         let indexed = q.scope.as_ref().is_none_or(|s| content::in_scope(s, home));
         let built = indexed && self.s.content_holds(q.scope.as_deref());
@@ -540,25 +583,31 @@ impl Engine {
         Ok((content::verify(g, &paths, q.limit), false))
     }
 
+    /// How it's doing. Never waits: while the index is being written to, or
+    /// something waits to (a search going on holds it up), it's as it was
+    /// last time. An app asks on its main thread.
     pub fn status(&self) -> Status {
-        let l = self.s.live.read().unwrap();
-        let c = self.s.content.read().unwrap();
-        Status {
-            ready: l.is_some(),
-            entries: l.as_ref().map_or(0, |l| l.base.n),
-            dirs: l.as_ref().map_or(0, |l| l.base.d),
-            overlay: l.as_ref().map_or(0, |l| l.over.len()),
-            removed: l.as_ref().map_or(0, |l| l.dead_count),
-            event_id: l.as_ref().map_or(0, |l| l.event_id),
-            index_bytes: l.as_ref().map_or(0, |l| l.base.bytes()),
-            content_docs: c.docs(),
-            content_segments: c.segs.len(),
-            content_bytes: c.bytes(),
-            content_pending: self.s.content_pending.load(Ordering::Relaxed),
-            full_disk_access: walk::SKIP.get().is_none(),
-            owner: self.s.owner(),
-            rebuilding: self.s.rebuilding.load(Ordering::Relaxed) || self.s.rebuild_requested.load(Ordering::Relaxed),
+        let mut last = self.s.status.lock().unwrap();
+        if let (Ok(l), Ok(c)) = (self.s.live.try_read(), self.s.content.try_read()) {
+            *last = Status {
+                ready: l.is_some(),
+                entries: l.as_ref().map_or(0, |l| l.base.n),
+                dirs: l.as_ref().map_or(0, |l| l.base.d),
+                overlay: l.as_ref().map_or(0, |l| l.over.len()),
+                removed: l.as_ref().map_or(0, |l| l.dead_count),
+                event_id: l.as_ref().map_or(0, |l| l.event_id),
+                index_bytes: l.as_ref().map_or(0, |l| l.base.bytes()),
+                content_docs: c.docs(),
+                content_segments: c.segs.len(),
+                content_bytes: c.bytes(),
+                ..Default::default()
+            };
         }
+        last.content_pending = self.s.content_pending.load(Ordering::Relaxed);
+        last.full_disk_access = walk::SKIP.get().is_none();
+        last.owner = self.s.owner();
+        last.rebuilding = self.s.rebuilding.load(Ordering::Relaxed) || self.s.rebuild_requested.load(Ordering::Relaxed);
+        last.clone()
     }
 
     /// (Finder2) Crawl the whole disk afresh, as on the first run, and swap
@@ -586,8 +635,9 @@ impl Engine {
     }
 
     /// Have `f` told the folders each batch of disk changes touched (true:
-    /// and maybe anything below them), as the batch is applied (on the
-    /// thread applying it: keep `f` quick).
+    /// and maybe anything below them), as they come (on the thread applying
+    /// them: keep `f` quick). The index may not have them yet: reading it
+    /// (`with_live`, a search) has them applied first.
     pub fn on_change(&self, f: impl Fn(&[(&[u8], bool)]) + Send + Sync + 'static) {
         self.s.on_change.write().unwrap().push(Box::new(f));
     }
@@ -611,6 +661,43 @@ impl Shared {
 
     fn owner(&self) -> bool {
         self.owner.load(Ordering::Relaxed)
+    }
+
+    /// (Finder2) Have the changes waiting for their batch (see `BATCH`)
+    /// applied now, and wait for that, `most` at the most; with `content`,
+    /// until greps know of them too. Nothing to wait for if none are: a
+    /// batch being applied already isn't waited for. Nor are folders held
+    /// back meanwhile (see `QUIET_SHARE`), being big, unless `held`: they
+    /// come right after.
+    fn catch_up(&self, most: Duration, content: bool, held: bool) {
+        let (behind, caught_up) = &self.behind;
+        let state = behind.lock().unwrap();
+        if !state.waiting && !state.held {
+            return;
+        }
+        self.hurry.store(true, Ordering::Relaxed);
+        let _ = self.wake.send(Vec::new());
+        if state.waiting || held {
+            drop(caught_up.wait_timeout_while(state, most, |b| b.waiting || (held && b.held) || (content && b.unmarked > 0)).unwrap());
+        }
+    }
+
+    fn set_behind(&self, f: impl FnOnce(&mut Behind)) {
+        let mut state = self.behind.0.lock().unwrap();
+        f(&mut state);
+        if !state.waiting {
+            // (Whoever waits for more than that looks again.)
+            self.behind.1.notify_all();
+        }
+    }
+
+    /// Have the content index look at these folders and trees again.
+    fn resync(&self, r: Resync) {
+        // (A follower's content index is its owner's to keep.)
+        if self.owner() {
+            self.set_behind(|b| b.unmarked += 1);
+        }
+        let _ = self.content_tx.send(r);
     }
 
     /// Run `f` on the name index. On the first run, before the whole disk
@@ -661,7 +748,7 @@ impl Shared {
             && content::in_scope(&e.dir, self.home.as_bytes())
             && !e.indexing.swap(true, Ordering::Relaxed)
         {
-            let _ = self.content_tx.send((Vec::new(), vec![e.dir.clone()]));
+            self.resync((Vec::new(), vec![e.dir.clone()]));
         }
     }
 
@@ -678,7 +765,8 @@ impl Shared {
         let n = self.streams.fetch_add(1, Ordering::Relaxed) + 1;
         // 10 ms: a change shows in ~12 ms (fseventsd's own delay); at 0.1 s,
         // one made within 0.1 s of another (save then rename) took ~100 ms.
-        // `Pace` keeps a busy folder from being listed that often.
+        // (For who's told at once, `Engine::on_change`: the index has them in
+        // batches, see `BATCH`.)
         let new = fsevents::watch(since, 0.01, self.wake.clone(), n);
         *self.stream.lock().unwrap() = Some(new);
     }
@@ -881,6 +969,7 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
                     sync_wants(shared, &pool, content::wants(&e.live, &home, &[], std::slice::from_ref(&dir)));
                     shared.content_early.lock().unwrap().push(dir);
                 }
+                shared.set_behind(|b| b.unmarked = b.unmarked.saturating_sub(1));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -896,12 +985,16 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
     // one reindex per 5 min instead of one per event batch.
     let mut pending: HashMap<(Vec<u8>, bool), (Instant, Instant)> = HashMap::new();
     loop {
-        let wait = if pending.is_empty() { Duration::from_secs(3600) } else { Duration::from_millis(250) };
+        // (Finder2: until the first is due, not a look every 250 ms.)
+        let due = |(first, last): &(Instant, Instant)| (*last + CONTENT_QUIET).min(*first + CONTENT_MAX_WAIT);
+        let wait = pending.values().map(due).min().map_or(Duration::from_secs(3600), |t| t.saturating_duration_since(Instant::now()));
         match rx.recv_timeout(wait) {
             Ok(first) => {
                 let now = Instant::now();
                 let mut changed = Vec::new();
+                let mut batches = 0;
                 for (d, t) in std::iter::once(first).chain(rx.try_iter()) {
+                    batches += 1;
                     for key in d.into_iter().map(|p| (p, false)).chain(t.into_iter().map(|p| (p, true))) {
                         // Most of the disk's churn (Library, caches) is outside the indexed area.
                         if content::in_scope(&key.0, &home)
@@ -919,13 +1012,14 @@ fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
                 if let Some(w) = wants {
                     shared.dirty.mark(&shared.content.read().unwrap(), w);
                 }
+                shared.set_behind(|b| b.unmarked = b.unmarked.saturating_sub(batches));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         let ripe: Vec<(Vec<u8>, bool)> = pending
             .iter()
-            .filter(|(_, (first, last))| last.elapsed() >= CONTENT_QUIET || first.elapsed() >= CONTENT_MAX_WAIT)
+            .filter(|(_, times)| due(times) <= Instant::now())
             .map(|(k, _)| k.clone())
             .collect();
         if ripe.is_empty() {
@@ -1069,7 +1163,7 @@ fn rebuild_all(shared: &Shared) {
     let live = Live::new(idx);
     *shared.live.write().unwrap() = Some(live);
     shared.rebuilding.store(false, Ordering::Relaxed);
-    let _ = shared.content_tx.send((Vec::new(), vec![b"/".to_vec()]));
+    shared.resync((Vec::new(), vec![b"/".to_vec()]));
     shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&b"/"[..], true)]));
 }
 
@@ -1090,7 +1184,13 @@ fn compact(shared: &Shared, why: &str) {
     // (After a failed save the file is older: keep the one just built.)
     let idx = if saved.is_ok() { Index::load(&path).unwrap_or(idx) } else { idx };
     let n = idx.n;
-    *shared.live.write().unwrap() = Some(Live::new(idx));
+    let mut new = Live::new(idx);
+    {
+        let mut live = shared.live.write().unwrap();
+        // (It's the same index: which folders it holds is still known.)
+        new.seen = live.as_mut().map(|l| std::mem::take(&mut l.seen)).unwrap_or_default();
+        *live = Some(new);
+    }
     release_memory();
     log(format!("compacted to {n} entries in {:.2?} ({why})", t.elapsed()));
 }
@@ -1131,7 +1231,7 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32, settled: bool) {
         std::mem::take(&mut live.trees)
     };
     let n = dirs.len();
-    let _ = shared.content_tx.send((dirs, trees));
+    shared.resync((dirs, trees));
     shared.on_change.read().unwrap().iter().for_each(|f| f(&[(&b"/"[..], true)]));
     log(format!(
         "FSEvents lost track of / ({why}, flags {flags:#x}): relisted {n} folders changed since {from} in {:.2?} ({stat_time:.2?} checking)",
@@ -1146,13 +1246,30 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32, settled: bool) {
 /// entries (2.2 ms a listing) settles at ~9 listings a second.
 const RELIST_SHARE: u32 = 50;
 const RELIST_AHEAD: Duration = Duration::from_millis(2500);
+/// (Finder2) And while no one's searching, 1/QUIET_SHARE of the time, but
+/// at least every QUIET_MOST. What's always changing is mostly the same few
+/// big folders (the temporary one, 3400 entries, 10 ms a listing at this
+/// thread's priority; a browser's cache, 22,000 and 90 ms), and listing them
+/// was most of what this thread did. A search has them listed.
+const QUIET_SHARE: u32 = 1000;
+const QUIET_MOST: Duration = Duration::from_secs(30);
+
+/// This thread's processor time so far.
+fn thread_time() -> Duration {
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
 
 /// Folders whose events wait because they were listed a lot lately.
 #[derive(Default)]
 struct Pace {
     /// Per folder: when the time its listings may take is paid for (listing
     /// time x RELIST_SHARE, from when it was listed).
-    paid: HashMap<Vec<u8>, Instant>,
+    /// And when it is at QUIET_SHARE.
+    paid: HashMap<Vec<u8>, (Instant, Instant)>,
+    /// Is no one searching?
+    quiet: bool,
     /// Folders waiting for that: (recursive, oldest event id).
     held: HashMap<Vec<u8>, (bool, u64)>,
     /// `paid`'s size after it was last pruned of folders paid up.
@@ -1160,19 +1277,28 @@ struct Pace {
 }
 
 impl Pace {
-    /// May `dir` be listed now?
+    /// From when `dir` may be listed (None: at any time).
+    fn free_at(&self, dir: &[u8]) -> Option<Instant> {
+        let &(paid, quiet) = self.paid.get(dir)?;
+        let ahead = paid.checked_sub(RELIST_AHEAD);
+        if self.quiet { ahead.max(Some(quiet)) } else { ahead }
+    }
+
     fn free(&self, dir: &[u8], now: Instant) -> bool {
-        self.paid.get(dir).is_none_or(|&t| t <= now + RELIST_AHEAD)
+        self.free_at(dir).is_none_or(|t| t <= now)
     }
 
     /// Hold back the folders of `dirs` that ran too far ahead; add the held
-    /// ones now free.
-    fn sort(&mut self, dirs: &mut HashMap<Vec<u8>, (bool, u64)>, now: Instant) {
+    /// ones now free, unless they're for the next round.
+    fn sort(&mut self, dirs: &mut HashMap<Vec<u8>, (bool, u64)>, now: Instant, next: bool) {
         let early: Vec<Vec<u8>> = dirs.keys().filter(|d| !self.free(d, now)).cloned().collect();
         for d in early {
             let (r, id) = dirs.remove(&d).unwrap();
             let h = self.held.entry(d).or_insert((r, id));
             *h = (h.0 | r, h.1.min(id));
+        }
+        if next {
+            return;
         }
         let due: Vec<Vec<u8>> = self.held.keys().filter(|d| self.free(d, now)).cloned().collect();
         for d in due {
@@ -1182,20 +1308,25 @@ impl Pace {
         }
     }
 
-    fn listed(&mut self, dir: &[u8], took: Duration, now: Instant) {
+    /// `dir` was listed, in `took`, and `cpu` of it this thread's work: what
+    /// counts while no one's searching (not a wait for the disk or a core,
+    /// nor the scan of what's new in it, once).
+    fn listed(&mut self, dir: &[u8], took: Duration, cpu: Duration, now: Instant) {
         if self.paid.len() > 2 * self.kept.max(2048) {
-            self.paid.retain(|_, t| *t > now);
+            self.paid.retain(|_, (paid, quiet)| *paid.max(quiet) > now);
             self.kept = self.paid.len();
         }
         // (A listing that also scanned a big new subfolder holds it 1 s at most.)
-        let from = self.paid.get(dir).map_or(now, |&t| t.max(now));
-        self.paid.insert(dir.to_vec(), (from + took * RELIST_SHARE).min(now + RELIST_AHEAD + Duration::from_secs(1)));
+        let from = self.paid.get(dir).map_or(now, |&(t, _)| t.max(now));
+        let paid = (from + took * RELIST_SHARE).min(now + RELIST_AHEAD + Duration::from_secs(1));
+        self.paid.insert(dir.to_vec(), (paid, now + (cpu * QUIET_SHARE).min(QUIET_MOST)));
     }
 
-    /// Until the first held folder is free.
+    /// Until the first held folder is free; or, with no one searching, has
+    /// been for as long as a batch waits: it goes with the next one.
     fn wait(&self, now: Instant) -> Option<Duration> {
-        let free_at = |d: &Vec<u8>| self.paid.get(d).map_or(now, |&t| t.checked_sub(RELIST_AHEAD).unwrap_or(now));
-        self.held.keys().map(free_at).min().map(|t| t.saturating_duration_since(now))
+        let with_next = if self.quiet { BATCH } else { Duration::ZERO };
+        self.held.keys().map(|d| self.free_at(d).map_or(Duration::ZERO, |t| (t + with_next).saturating_duration_since(now))).min()
     }
 
     /// Event ids from this one on are not all applied yet.
@@ -1240,6 +1371,29 @@ fn utility_qos() {
     unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
 }
 
+/// (Finder2) Changes not applied yet, waiting for more (see `BATCH`).
+#[derive(Default)]
+struct Batch {
+    /// Per folder: (recursive, oldest event id).
+    dirs: HashMap<Vec<u8>, (bool, u64)>,
+    /// The flags events for / came with.
+    root_flags: u32,
+    /// When its first event came.
+    from: Option<Instant>,
+}
+
+impl Batch {
+    /// Until it's due, if there's one.
+    fn wait(&self) -> Option<Duration> {
+        self.from.map(|t| BATCH.saturating_sub(t.elapsed()))
+    }
+}
+
+/// What `Behind` says of these.
+fn waits(batch: &Batch, pace: &Pace) -> (bool, bool) {
+    (batch.from.is_some(), pace.quiet && !pace.held.is_empty())
+}
+
 fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
     utility_qos();
     let mut last_save = Instant::now();
@@ -1252,6 +1406,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
     // Replays in a row that dropped again; after `REPLAYS_MAX`, a relist.
     let mut replays = 0;
     let mut pace = Pace::default();
+    let mut batch = Batch::default();
     // A long replay at the start (what changed since the index was saved) is
     // saved as soon as it's all applied: else every start replays it again,
     // longer each time, until 50,000 changes or 12 hours have passed in one
@@ -1268,7 +1423,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
     let mut newest = 0;
     loop {
         let wait = if gap.is_some() { Duration::from_millis(250) } else { Duration::from_secs(60) };
-        let wait = pace.wait(Instant::now()).map_or(wait, |w| w.min(wait));
+        let wait = pace.wait(Instant::now()).into_iter().chain(batch.wait()).fold(wait, Duration::min);
         let mut events = match rx.recv_timeout(wait) {
             Ok(b) => b,
             Err(RecvTimeoutError::Timeout) => Vec::new(),
@@ -1276,15 +1431,20 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         };
         events.extend(rx.try_iter().flatten());
         if shared.owner() && shared.rebuild_requested.load(Ordering::Relaxed) {
+            // (Nor does a search wait for what comes after all that.)
+            shared.set_behind(|b| (b.waiting, b.held) = (false, false));
             rebuild_all(shared);
         }
         // The owner wrote the index files: a follower picks that up now
         // rather than at its next periodic check.
         let owner_wrote = events.iter().any(|e| under(&e.path, ours));
-        let (mut rebuild, mut root_flags, had_events) = (false, 0, !events.is_empty());
-        let mut dirs: HashMap<Vec<u8>, (bool, u64)> = HashMap::new();
-        if had_events {
-            let mut last_good = shared.live.read().unwrap().as_ref().map_or(0, |l| l.event_id);
+        // (A replay's applied as it comes, to be done with it.)
+        let replaying = shared.replaying.load(Ordering::Relaxed);
+        let mut unseen = false;
+        if !events.is_empty() {
+            let mut came: HashMap<Vec<u8>, bool> = HashMap::new();
+            batch.from.get_or_insert_with(Instant::now);
+            let applied = shared.live.read().unwrap().as_ref().map_or(0, |l| l.event_id);
             let current = shared.streams.load(Ordering::Relaxed);
             for e in events {
                 if e.path == b"/" && e.flags & MUST_SCAN_SUBDIRS != 0 {
@@ -1295,21 +1455,18 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                     // covered by the stream that replaced it.
                     if e.flags & (USER_DROPPED | KERNEL_DROPPED) == USER_DROPPED {
                         if e.stream == current {
-                            let from = if shared.replaying.load(Ordering::Relaxed) { shared.since.load(Ordering::Relaxed) } else { last_good };
+                            let from = if shared.replaying.load(Ordering::Relaxed) { shared.since.load(Ordering::Relaxed) } else { newest.max(applied) };
                             gap = Some((gap.map_or(from, |(g, _)| g.min(from)), Instant::now()));
                         }
                         continue;
                     }
-                    root_flags |= e.flags;
+                    batch.root_flags |= e.flags;
                 }
                 // (What's left of a replaced stream's is applied, and that's
                 // all: the one that replaced it brings the same again.)
                 let left_over = e.stream != current;
                 if !left_over {
                     newest = newest.max(e.id);
-                    if gap.is_none() {
-                        last_good = last_good.max(e.id);
-                    }
                 }
                 if e.flags & HISTORY_DONE != 0 {
                     if left_over {
@@ -1325,28 +1482,52 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                     }
                     continue;
                 }
-                let d = dirs.entry(crate::live::normalize(&e.path)).or_insert((false, e.id));
-                *d = (d.0 | (e.flags & MUST_SCAN_SUBDIRS != 0), d.1.min(e.id));
+                let (dir, deep) = (crate::live::normalize(&e.path), e.flags & MUST_SCAN_SUBDIRS != 0);
+                *came.entry(dir.clone()).or_default() |= deep;
+                let d = batch.dirs.entry(dir).or_insert((false, e.id));
+                *d = (d.0 | deep, d.1.min(e.id));
+            }
+            // (See `Seen`.)
+            unseen = {
+                let g = shared.live.read().unwrap();
+                let live = g.as_ref().unwrap();
+                came.iter().any(|(p, &deep)| !deep && !live.seen.has(p) && !walk::blocked(p))
+            };
+            // Told at once: a window showing the folder reads the disk.
+            let hooks = shared.on_change.read().unwrap();
+            if !hooks.is_empty() && !came.is_empty() {
+                let changed: Vec<(&[u8], bool)> = came.iter().map(|(p, &deep)| (p.as_slice(), deep)).collect();
+                hooks.iter().for_each(|f| f(&changed));
             }
         }
+        // Applied now, or with what comes in the next moments. (Not kept
+        // waiting past dropped events or an owner's save: which events are
+        // in the index is counted from there.)
         let now = Instant::now();
-        pace.sort(&mut dirs, now);
+        // (0: none yet.)
+        let searched = SEARCHED.load(Ordering::Relaxed);
+        let searching = searched > 0 && now_ns().saturating_sub(searched) < SEARCHING.as_nanos() as u64;
+        let hurry = shared.hurry.swap(false, Ordering::Relaxed);
+        // (Nor held back while the start's replay is still to be saved.)
+        pace.quiet = !hurry && !searching && !replaying && gap.is_none() && save_when_applied.is_none();
+        let at_once = hurry || searching || replaying || unseen || gap.is_some() || (owner_wrote && !shared.owner());
+        let due = [pace.wait(now), batch.wait()].into_iter().flatten().any(|w| w.is_zero());
+        let Batch { mut dirs, root_flags, from } = if at_once || due { std::mem::take(&mut batch) } else { Batch::default() };
+        shared.set_behind(|b| b.waiting |= batch.from.is_some());
+        let mut rebuild = false;
+        // (A search gets what's waiting first, then what was held back.)
+        pace.sort(&mut dirs, now, hurry && searching && from.is_some());
         // What the index is as of, once `dirs` are applied: with a gap, only
-        // up to its start; with folders held back, up to their first event.
-        let (upto, replaying) = (newest.min(pace.floor().saturating_sub(1)), shared.replaying.load(Ordering::Relaxed));
+        // up to its start; with folders held back, up to their first event;
+        // and no further while there are more waiting.
+        let upto = newest.min(pace.floor().saturating_sub(1));
+        let more = batch.from.is_some() || shared.replaying.load(Ordering::Relaxed);
         let as_of = |id: u64| match gap {
             Some((from, _)) => id.min(from),
-            None if replaying => id,
+            None if more => id,
             None => id.max(upto),
         };
         if !dirs.is_empty() {
-            // The folders listed now (a held one is told when it is due).
-            let hooks = shared.on_change.read().unwrap();
-            if !hooks.is_empty() {
-                let changed: Vec<(&[u8], bool)> = dirs.iter().map(|(p, &(r, _))| (p.as_slice(), r)).collect();
-                hooks.iter().for_each(|f| f(&changed));
-            }
-            drop(hooks);
             let mut trees = Vec::new();
             // Read the disk under the read lock, then apply in memory: a
             // search never waits on a folder listing or a new subtree's scan.
@@ -1355,9 +1536,9 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                 let live = g.as_ref().unwrap();
                 dirs.iter()
                     .map(|(p, &(recursive, _))| {
-                        let t = Instant::now();
+                        let (t, cpu) = (Instant::now(), thread_time());
                         let f = live.fetch(p, recursive);
-                        pace.listed(p, t.elapsed(), now);
+                        pace.listed(p, t.elapsed(), thread_time() - cpu, now);
                         f
                     })
                     .collect()
@@ -1375,8 +1556,10 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
             }
             let (rec, flat): (Vec<_>, Vec<_>) = dirs.into_iter().partition(|(_, (r, _))| *r);
             trees.extend(rec.into_iter().map(|(p, _)| p));
-            let _ = shared.content_tx.send((flat.into_iter().map(|(p, _)| p).collect(), trees));
+            shared.resync((flat.into_iter().map(|(p, _)| p).collect(), trees));
         }
+        // (Whoever waited for these has them.)
+        shared.set_behind(|b| (b.waiting, b.held) = waits(&batch, &pace));
         // (A replay's last word, that it's done, brings no folder with it.)
         let id = shared.live.read().unwrap().as_ref().unwrap().event_id;
         if as_of(id) != id {
@@ -1407,9 +1590,10 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                 replay_started.get_or_insert_with(Instant::now);
             }
             (gap, replays) = (None, replays + 1);
-        } else if had_events && gap.is_none() && pace.held.is_empty() && !shared.replaying.load(Ordering::Relaxed) {
+        } else if from.is_some() && batch.from.is_none() && gap.is_none() && !shared.replaying.load(Ordering::Relaxed) {
             // Everything up to this batch is applied (a change's event can
-            // trail it by the stream latency; relisting keeps a margin).
+            // trail it by the stream latency, and a folder be held back for
+            // QUIET_MOST; relisting keeps a margin).
             shared.live.write().unwrap().as_mut().unwrap().synced_at = crate::query::now_secs();
         }
         if let Some(l) = shared.live.read().unwrap().as_ref() {
@@ -1439,13 +1623,16 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
             let stale = live.event_id != live.base.event_id;
             (fold_due(live.over.len(), live.dead_count, live.base.n, stale, last_save.elapsed()), live.event_id)
         };
-        let asked = shared.save_requested.swap(false, Ordering::Relaxed);
+        // (With what came before that was asked.)
+        let asked = batch.from.is_none() && shared.save_requested.swap(false, Ordering::Relaxed);
         let replayed = save_when_applied.is_some_and(|upto| applied >= upto);
         let why = if replayed { Some("what changed since the last run") } else { due.or(asked.then_some("as asked")) };
         if let Some(why) = why {
             // (Whatever it's for, all that's applied is saved.)
             save_when_applied = save_when_applied.filter(|&upto| applied < upto);
+            shared.set_behind(|b| (b.waiting, b.held) = (false, false));
             compact(shared, why);
+            shared.set_behind(|b| (b.waiting, b.held) = waits(&batch, &pace));
             last_save = Instant::now();
         }
     }
@@ -1612,6 +1799,109 @@ mod tests {
         let now = fsevents::current_id();
         dropped(901);
         assert!(t.comes(|l| l.event_id >= now));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Changes wait to be applied together, but for one in a folder not
+    /// listed lately. One that has been swapped for another meanwhile is
+    /// told from it; and the index isn't said to be as of what's waiting.
+    #[test]
+    fn swapped_while_waiting() {
+        let d = scratch("swap");
+        for f in ["dist/old", "next/new"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let root = d.as_os_str().as_bytes();
+        let t = Told::new("swap", root, false);
+        let started = Instant::now();
+        t.tell(root, 5, 0, t.stream);
+        assert!(t.comes(|l| l.event_id == 5) && started.elapsed() < BATCH / 2, "not seen yet: at once");
+        std::fs::rename(d.join("dist"), d.join("dist.old")).unwrap();
+        t.tell(root, 6, 0, t.stream);
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::rename(d.join("next"), d.join("dist")).unwrap();
+        t.tell(root, 7, 0, t.stream);
+        assert_eq!(t.as_of(), 5, "seen: waiting for more");
+        assert!(t.comes(|l| l.event_id == 7));
+        let g = t.shared.live.read().unwrap();
+        let mut held = Vec::new();
+        crate::live::for_each_path(&g.as_ref().unwrap().to_listings(), b"/", |p, _| {
+            held.extend(p.strip_prefix(root).filter(|r| !r.is_empty()).map(|r| String::from_utf8_lossy(r).into_owned()));
+        });
+        held.sort();
+        assert_eq!(held, ["/dist", "/dist.old", "/dist.old/old", "/dist/new"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A big folder that's always changing is listed less while no one's
+    /// searching, and as soon as someone does.
+    #[test]
+    fn quiet_pace() {
+        let ms = Duration::from_millis;
+        let (mut pace, now) = (Pace { quiet: true, ..Pace::default() }, Instant::now());
+        pace.listed(b"/big", ms(400), ms(10), now);
+        pace.listed(b"/huge", ms(500), ms(500), now);
+        pace.listed(b"/small", ms(1), ms(1), now);
+        let mut dirs: HashMap<_, _> = [&b"/big"[..], b"/huge", b"/small", b"/new"].map(|d| (d.to_vec(), (false, 7))).into();
+        pace.sort(&mut dirs, now + ms(1500), false);
+        let left = |dirs: &HashMap<Vec<u8>, _>| {
+            let mut l: Vec<_> = dirs.keys().map(|d| String::from_utf8_lossy(d).into_owned()).collect();
+            l.sort();
+            l
+        };
+        assert_eq!(left(&dirs), ["/new", "/small"]);
+        assert_eq!((pace.floor(), pace.wait(now)), (7, Some(ms(10_000) + BATCH)));
+        // One comes free: with the batch that comes next.
+        let mut dirs = HashMap::from([(b"/new".to_vec(), (false, 8))]);
+        pace.sort(&mut dirs, now + ms(10_001), false);
+        assert_eq!(left(&dirs), ["/big", "/new"]);
+        assert_eq!(dirs[&b"/big"[..]], (false, 7));
+        assert_eq!(pace.wait(now), Some(QUIET_MOST + BATCH));
+        // A search: what's waiting, then the rest.
+        pace.quiet = false;
+        let mut dirs = HashMap::from([(b"/new".to_vec(), (false, 9))]);
+        pace.sort(&mut dirs, now + ms(11_000), true);
+        assert_eq!((left(&dirs), pace.floor(), pace.wait(now + ms(11_000))), (vec!["/new".into()], 7, Some(Duration::ZERO)));
+        let mut dirs = HashMap::new();
+        pace.sort(&mut dirs, now + ms(11_000), false);
+        assert_eq!((left(&dirs), pace.floor(), pace.wait(now)), (vec!["/huge".into()], u64::MAX, None));
+    }
+
+    /// What's held back comes when it's asked for, and until then the index
+    /// isn't said to be as of it.
+    #[test]
+    fn held_until_asked() {
+        let d = scratch("held");
+        // (Enough to take 4 ms to list, held for 4 seconds then.)
+        for i in 0..10_000 {
+            std::fs::write(d.join(format!("f{i}")), "").unwrap();
+        }
+        let root = d.as_os_str().as_bytes();
+        let t = Told::new("held", root, false);
+        t.tell(root, 5, 0, t.stream);
+        assert!(t.comes(|l| l.event_id == 5));
+        std::fs::write(d.join("new"), "x").unwrap();
+        t.tell(root, 6, 0, t.stream);
+        let new = crate::live::join(root, b"new");
+        let look = || {
+            let g = t.shared.live.read().unwrap();
+            let l = g.as_ref().unwrap();
+            (l.over.contains_key(&new), l.event_id)
+        };
+        std::thread::sleep(BATCH + Duration::from_millis(500));
+        assert_eq!(look(), (false, 5));
+        let asked = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| t.shared.catch_up(Duration::from_secs(5), false, true));
+            // (It wakes the engine's own loop, which never starts here.)
+            while !t.shared.hurry.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            t.tx.send(Vec::new()).unwrap();
+        });
+        assert_eq!(look(), (true, 6));
+        assert!(asked.elapsed() < BATCH / 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 

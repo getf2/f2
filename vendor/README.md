@@ -63,6 +63,27 @@ Changes from upstream:
 - `try_upgrade` (`src/engine.rs`): a follower that takes over applies what
   the last owner's index lacked before it saves, not after; and once it
   follows a newer save, it no longer replays from a gap before that.
+- `apply_loop` (`src/engine.rs`): changes are applied together every 2
+  seconds (`BATCH`), not as each comes, but for 10 seconds after a search
+  (`SEARCHING`). A search, a grep or `with_live` has those waiting applied
+  first (`Shared::catch_up`, 20 ms at most; 250 for `with_live`), and
+  `Engine::on_change` is told at once, before the index has them.
+- `Live::diff` (`src/live.rs`): a folder is compared with the index once,
+  in `fetch`, in name order. Upstream did it twice, the second time
+  holding searches up, through a hash table with a copy of every name.
+- `Pace` (`src/engine.rs`): while no one's searching, a folder may take a
+  thousandth of the time being listed (`QUIET_SHARE`), not a fiftieth, but
+  at least every 30 seconds. A search has those held back listed too, right
+  after what's waiting (`Behind::held`); `with_live` waits for them.
+- `Live::seen` (`src/live.rs`): the folders in each folder listed lately,
+  by their inodes, so one swapped for another of the same name (a build
+  moved into the last one's place) is told from it. Upstream had the old
+  one's contents for good. In a folder not listed lately, one's taken to be
+  swapped if it was renamed since the index was as of (`Within`,
+  `src/walk.rs`), and a folder's name came or went beside it or it came
+  from another folder; and that folder isn't kept waiting for more.
+- `Engine::status` (`src/engine.rs`) never waits for the index: it's as it
+  was last time while something writes to it.
 
 - `Git::changed` (`src/git.rs`): a change in a repo gets its status read
   only if it was asked for (`Git::load`, recorded in `Repo::asked`), not

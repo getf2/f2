@@ -6,9 +6,10 @@
 //! replaying history, duplicate events, and events that race a compaction
 //! are all harmless.
 
-use crate::index::{Index, enc_size};
-use crate::walk::{self, FLAG_MOUNT, KIND_DIR, Listing, NONE, RawEnt};
+use crate::index::{Fx, Index, enc_size};
+use crate::walk::{self, FLAG_MOUNT, KIND_DIR, Listing, NONE, RawEnt, Within};
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 
 #[derive(Clone, Copy)]
 pub struct OEnt {
@@ -64,6 +65,74 @@ impl Flat {
     }
 }
 
+/// (Finder2) The folders in each folder listed lately, by their inodes: one
+/// swapped for another of the same name (a build moved into the last one's
+/// place) is told from it by that alone, as FSEvents says only that
+/// something changed in the folder they're in. Listed after each rename,
+/// the name's gone in between; listed once after both, it never was. For a
+/// folder that isn't here, when its folders were renamed or moved to it
+/// tells most of it (`Within::changed`: not for one written to right after);
+/// so it's listed as soon as something changes in it, and one that is here
+/// can wait (see `engine::BATCH`).
+#[derive(Default)]
+pub struct Seen {
+    /// Each folder's: when, by `tick`, and (its folder's name, hashed; inode)
+    /// in order.
+    dirs: BTreeMap<Vec<u8>, (u32, Box<[(u64, u64)]>)>,
+    tick: u32,
+    inodes: usize,
+}
+
+/// How many folders are kept, and how many inodes for them all (2 MB): past
+/// either, the older half goes.
+const SEEN_DIRS: usize = 4096;
+const SEEN_INODES: usize = 1 << 17;
+
+impl Seen {
+    pub fn has(&self, dir: &[u8]) -> bool {
+        self.dirs.contains_key(dir)
+    }
+
+    fn put(&mut self, dir: &[u8], mut inodes: Vec<(u64, u64)>) {
+        self.forget(dir);
+        // (One with thousands of folders in it: listed as things change.)
+        if inodes.len() > SEEN_INODES / 8 {
+            return;
+        }
+        inodes.sort_unstable();
+        self.tick += 1;
+        self.inodes += inodes.len();
+        self.dirs.insert(dir.to_vec(), (self.tick, inodes.into()));
+        if self.dirs.len() > SEEN_DIRS || self.inodes > SEEN_INODES {
+            let mut ticks: Vec<u32> = self.dirs.values().map(|(t, _)| *t).collect();
+            let half = ticks.len() / 2;
+            let from = *ticks.select_nth_unstable(half).1;
+            self.dirs.retain(|_, (t, _)| *t >= from);
+            self.inodes = self.dirs.values().map(|(_, i)| i.len()).sum();
+        }
+    }
+
+    fn forget(&mut self, dir: &[u8]) {
+        if let Some((_, gone)) = self.dirs.remove(dir) {
+            self.inodes -= gone.len();
+        }
+    }
+
+    /// `dir` is gone, or another's in its place: what was in it is too.
+    fn forget_subtree(&mut self, dir: &[u8]) {
+        self.forget(dir);
+        let (lo, hi) = subtree_bounds(dir);
+        while let Some(below) = self.dirs.range(lo.clone()..hi.clone()).next().map(|(k, _)| k.clone()) {
+            self.forget(&below);
+        }
+    }
+}
+
+fn name_hash(name: &[u8]) -> u64 {
+    use std::hash::BuildHasher;
+    Fx.hash_one(name)
+}
+
 pub struct Live {
     pub base: Index,
     dead: Vec<u64>,
@@ -82,6 +151,7 @@ pub struct Live {
     pub synced_at: u32,
     /// Overlay folder -> prior of its nearest base folder.
     priors: HashMap<Vec<u8>, i8>,
+    pub seen: Seen,
 }
 
 /// What `Live::fetch` read from disk for one folder update.
@@ -91,7 +161,25 @@ pub struct Fetched {
     blocked: bool,
     attrs: Option<OEnt>,
     listing: Option<Listing>,
+    /// How the listing differs from the index.
+    changes: Vec<Change>,
+    /// Its folders' inodes, for `Seen`.
+    inodes: Vec<(u64, u64)>,
     scans: HashMap<Vec<u8>, Vec<Listing>>,
+}
+
+/// (Finder2) One way a folder differs from what the index holds for it:
+/// `u32` is an entry of its listing, `Option<u32>` what's held, a base
+/// entry or (None) one in the overlay.
+#[derive(Debug, PartialEq)]
+enum Change {
+    New(u32),
+    /// Something else has its name now: of another kind (a file where a
+    /// folder was, say), or another folder.
+    Other(u32, Option<u32>),
+    /// Its size or date.
+    Attrs(u32, Option<u32>),
+    Gone(Vec<u8>, Option<u32>),
 }
 
 pub enum Applied {
@@ -123,6 +211,7 @@ impl Live {
             names_cache: Default::default(),
             synced_at,
             priors: HashMap::new(),
+            seen: Seen::default(),
         }
     }
 
@@ -178,6 +267,7 @@ impl Live {
 
     fn drop_over_subtree(&mut self, path: &[u8]) {
         self.priors.remove(path);
+        self.seen.forget_subtree(path);
         if let Some(o) = self.over.remove(path) {
             self.flat.clear(o);
         }
@@ -216,7 +306,7 @@ impl Live {
     /// caller does this under a read lock and searches keep answering.
     pub fn fetch(&self, path: &[u8], recursive: bool) -> Fetched {
         let p = normalize(path);
-        let mut f = Fetched { path: p, recursive, blocked: false, attrs: None, listing: None, scans: HashMap::new() };
+        let mut f = Fetched { path: p, recursive, blocked: false, attrs: None, listing: None, changes: Vec::new(), inodes: Vec::new(), scans: HashMap::new() };
         // Not even an lstat inside folders we may not touch.
         if walk::blocked(&f.path) {
             f.blocked = true;
@@ -235,24 +325,19 @@ impl Live {
             }
             return f;
         }
-        let Some(listing) = walk::list_one(&f.path) else {
+        let known = self.seen.dirs.get(&f.path).is_some_and(|(_, inodes)| !inodes.is_empty());
+        let Some((listing, folders)) = walk::list_folders(&f.path, !known) else {
             f.attrs = lstat(&f.path);
             return f;
         };
+        f.changes = self.diff(&f.path, &listing, &folders);
+        f.inodes = folders.iter().map(|w| (name_hash(name_in(&listing, w.at)), w.inode)).collect();
         // Children that will be added as folders get their subtree scanned now.
-        let cur = self.current_children(&f.path);
-        for r in &listing.ents {
-            if r.kind & 3 != KIND_DIR || r.kind & FLAG_MOUNT != 0 {
-                continue;
-            }
-            let name = &listing.names[r.name_off as usize..][..r.name_len as usize];
-            let was_dir = match cur.get(name) {
-                Some(Some(c)) => self.base.kind(*c as usize) & 3 == KIND_DIR,
-                Some(None) => self.over.get(&join(&f.path, name)).is_some_and(|o| o.kind & 3 == KIND_DIR),
-                None => false,
-            };
-            if !was_dir {
-                let child = join(&f.path, name);
+        for c in &f.changes {
+            let (Change::New(i) | Change::Other(i, _)) = *c else { continue };
+            let r = &listing.ents[i as usize];
+            if r.kind & 3 == KIND_DIR && r.kind & FLAG_MOUNT == 0 {
+                let child = join(&f.path, name_in(&listing, i));
                 let ls = walk::scan(&child, 4);
                 f.scans.insert(child, ls);
             }
@@ -261,25 +346,113 @@ impl Live {
         f
     }
 
-    /// Children the index holds for `p`: name -> base entry, or None for an
-    /// overlay entry.
-    fn current_children(&self, p: &[u8]) -> HashMap<Vec<u8>, Option<u32>> {
-        let mut cur: HashMap<Vec<u8>, Option<u32>> = HashMap::new();
+    /// (Finder2) How `p`, as just listed, differs from what the index holds
+    /// for it. Both in name order (the base keeps its folders so), side by
+    /// side: nothing is copied or hashed for a child that's as it was.
+    fn diff(&self, p: &[u8], l: &Listing, folders: &[Within]) -> Vec<Change> {
+        let mut order: Vec<u32> = (0..l.ents.len() as u32).collect();
+        order.sort_unstable_by(|&a, &b| name_in(l, a).cmp(name_in(l, b)));
+        // (A folder written to while it's listed can list a name twice.)
+        order.dedup_by(|a, b| name_in(l, *a) == name_in(l, *b));
+        let mut listed = order.iter().copied().peekable();
+        let seen = self.seen.dirs.get(p).map_or(&[][..], |(_, seen)| seen);
+        // (All before that is in the index, but for how events trail.)
+        let since = self.synced_at.saturating_sub(crate::engine::SYNC_MARGIN);
+        // None: maybe. Not listed lately, but renamed since the index was as
+        // of, or its access changed, say, or it was unpacked.
+        let swapped = |i: u32, name: &[u8]| {
+            let Ok(at) = folders.binary_search_by_key(&i, |w| w.at) else { return Some(false) };
+            let now = &folders[at];
+            match seen.binary_search_by_key(&name_hash(name), |s| s.0) {
+                Ok(was) => Some(seen[was].1 != now.inode),
+                Err(_) if now.changed == 0 || now.changed < since => Some(false),
+                Err(_) => now.came.then_some(true),
+            }
+        };
+        let (mut out, mut maybe) = (Vec::new(), Vec::new());
+        let mut held = |name: &[u8], kind: u8, base: Option<u32>, changed: &dyn Fn(&RawEnt) -> bool| {
+            while let Some(i) = listed.next_if(|&i| name_in(l, i) < name) {
+                out.push(Change::New(i));
+            }
+            let Some(i) = listed.next_if(|&i| name_in(l, i) == name) else {
+                return out.push(Change::Gone(name.to_vec(), base));
+            };
+            let r = &l.ents[i as usize];
+            let swap = if r.kind & 3 == KIND_DIR { swapped(i, name) } else { Some(false) };
+            if swap.is_none() {
+                maybe.push((i, base));
+            }
+            if r.kind & 3 != kind & 3 || swap == Some(true) {
+                out.push(Change::Other(i, base));
+            } else if changed(r) {
+                out.push(Change::Attrs(i, base));
+            }
+        };
+        let (over, below) = self.over_children(p);
+        let mut over = over.into_iter().peekable();
+        let differs = |o: &OEnt, r: &RawEnt| (o.kind, o.size, o.mtime) != (r.kind, r.size, r.mtime);
         if let Some(d) = self.base_alive(p).and_then(|e| self.base.dir_of(e)) {
-            for c in self.base.children(d) {
-                if !self.is_dead(c as u32) {
-                    cur.insert(self.base.name(c).to_vec(), Some(c as u32));
+            for c in self.base.children(d).filter(|&c| !self.is_dead(c as u32)) {
+                let name = self.base.name(c);
+                while let Some((n, o)) = over.next_if(|o| *o.0 < *name) {
+                    held(n, o.kind, None, &|r| differs(o, r));
                 }
+                // (Held in both: the overlay's is the later one.)
+                if over.peek().is_some_and(|o| *o.0 == *name) {
+                    continue;
+                }
+                held(&name, self.base.kind(c), Some(c as u32), &|r| {
+                    r.kind & 3 != KIND_DIR && (self.base.size_raw(c) != enc_size(r.size) || self.base.mtime(c) != r.mtime)
+                });
             }
         }
-        let (lo, hi) = subtree_bounds(p);
+        for (n, o) in over {
+            held(n, o.kind, None, &|r| differs(o, r));
+        }
+        out.extend(listed.map(Change::New));
+        // A folder that's gone and isn't held, but what was in it is: it was
+        // listed for an event of its own, and renamed before this one was.
+        for name in below {
+            if self.base_alive(&join(p, name)).is_none() && order.binary_search_by(|&i| name_in(l, i).cmp(name)).is_err() {
+                out.push(Change::Gone(name.to_vec(), None));
+            }
+        }
+        // (It was, if a folder's name came or went beside it: that's where
+        // the one before it went, or what this one was called.)
+        let folder = |c: &Change| match c {
+            Change::New(i) => l.ents[*i as usize].kind & 3 == KIND_DIR,
+            Change::Gone(name, was) => self.kind_held(&join(p, name), *was) & 3 == KIND_DIR,
+            _ => false,
+        };
+        if !maybe.is_empty() && out.iter().any(folder) {
+            out.extend(maybe.into_iter().map(|(i, was)| Change::Other(i, was)));
+        }
+        out
+    }
+
+    /// What the overlay holds right in `p`, in name order; and the folders in
+    /// `p` it only holds something below. What's in its folders is stepped
+    /// over, not walked: the home folder's changes often, and most of the
+    /// overlay is somewhere below it.
+    fn over_children(&self, p: &[u8]) -> (Vec<(&[u8], &OEnt)>, Vec<&[u8]>) {
+        let (mut lo, hi) = subtree_bounds(p);
         let plen = lo.len();
-        for k in self.over.range(lo..hi).map(|(k, _)| k) {
-            if !k[plen..].contains(&b'/') {
-                cur.insert(k[plen..].to_vec(), None);
+        let (mut out, mut below): (Vec<(&[u8], &OEnt)>, Vec<&[u8]>) = Default::default();
+        'seek: loop {
+            for (k, o) in self.over.range::<[u8], _>((Bound::Included(&lo[..]), Bound::Excluded(&hi[..]))) {
+                let Some(slash) = k[plen..].iter().position(|&b| b == b'/') else {
+                    out.push((&k[plen..], o));
+                    continue;
+                };
+                let name = &k[plen..plen + slash];
+                if out.binary_search_by(|(n, _)| (*n).cmp(name)).is_err() {
+                    below.push(name);
+                }
+                lo = subtree_bounds(&k[..plen + slash]).1;
+                continue 'seek;
             }
+            return (out, below);
         }
-        cur
     }
 
     /// The memory half of `apply_dir`: diff what `fetch` read into the index.
@@ -302,76 +475,73 @@ impl Live {
         let Some(listing) = f.listing else {
             if f.attrs.is_none() {
                 self.remove_path(&p);
+            } else if !self.seen.has(&p) {
+                // (One that can't be read, as Spotlight's own can't without
+                // Full Disk Access, changing 6 times a second: it's been
+                // looked at, for all that can be seen in it.)
+                self.seen.put(&p, Vec::new());
             }
             return Applied::Done;
         };
-        let mut cur = self.current_children(&p);
-        for r in &listing.ents {
-            let name = &listing.names[r.name_off as usize..][..r.name_len as usize];
-            let child = join(&p, name);
-            let now = OEnt::new(name, r.kind, r.size, r.mtime);
-            match cur.remove(name) {
-                None => {
+        // (Finder2) As `fetch` found it. Another applied since may have added
+        // or removed this folder, or one holding it: each change is as good
+        // made twice, and what the disk did between the two listings has an
+        // event of its own coming.
+        self.seen.put(&p, f.inodes);
+        for change in f.changes {
+            match change {
+                Change::New(i) => {
+                    let (child, now) = found(&p, &listing, i);
                     let scan = f.scans.remove(&child);
-                    self.add_new(child, now, scan)
+                    self.add_new(child, now, scan);
                 }
-                Some(Some(c)) => {
-                    let c = c as usize;
-                    let was_kind = self.base.kind(c);
-                    if was_kind & 3 != now.kind & 3 {
-                        // A folder no more: what was added in it goes too.
-                        if was_kind & 3 == KIND_DIR {
-                            self.trees.push(child.clone());
-                            self.drop_over_subtree(&child);
-                        }
-                        self.kill_subtree(c as u32);
-                        let scan = f.scans.remove(&child);
-                        self.add_new(child, now, scan);
-                    } else if now.kind & 3 != KIND_DIR && (self.base.size_raw(c) != enc_size(now.size) || self.base.mtime(c) != now.mtime) {
-                        self.kill(c as u32);
-                        self.put(child, now);
+                Change::Other(i, was) => {
+                    let (child, now) = found(&p, &listing, i);
+                    self.remove_child(&child, was);
+                    let scan = f.scans.remove(&child);
+                    self.add_new(child, now, scan);
+                }
+                Change::Attrs(i, was) => {
+                    if let Some(c) = was {
+                        self.kill(c);
                     }
+                    let (child, now) = found(&p, &listing, i);
+                    self.put(child, now);
                 }
-                Some(None) => {
-                    let old = self.over[&child];
-                    if old.kind & 3 != now.kind & 3 {
-                        if old.kind & 3 == KIND_DIR {
-                            self.trees.push(child.clone());
-                        }
-                        self.drop_over_subtree(&child);
-                        let scan = f.scans.remove(&child);
-                        self.add_new(child, now, scan);
-                    } else if (old.kind, old.size, old.mtime) != (now.kind, now.size, now.mtime) {
-                        self.put(child, now);
-                    }
-                }
-            }
-        }
-        for (name, c) in cur {
-            let child = join(&p, &name);
-            match c {
-                Some(c) => {
-                    if self.base.kind(c as usize) & 3 == KIND_DIR {
-                        self.trees.push(child.clone());
-                        self.drop_over_subtree(&child);
-                    }
-                    self.kill_subtree(c)
-                }
-                None => {
-                    if self.over.get(&child).is_some_and(|o| o.kind & 3 == KIND_DIR) {
-                        self.trees.push(child.clone());
-                    }
-                    self.drop_over_subtree(&child)
-                }
+                Change::Gone(name, was) => self.remove_child(&join(&p, &name), was),
             }
         }
         Applied::Done
+    }
+
+    /// What `child` is held as: the base entry `was`, or (None) in the
+    /// overlay; or only what's below it is held.
+    fn kind_held(&self, child: &[u8], was: Option<u32>) -> u8 {
+        was.map_or_else(|| self.over.get(child).map_or(KIND_DIR, |o| o.kind), |c| self.base.kind(c as usize))
+    }
+
+    /// `child`, held as the base entry `was` (or None: in the overlay), is
+    /// gone: and with a folder, what was added in it.
+    fn remove_child(&mut self, child: &[u8], was: Option<u32>) {
+        let folder = self.kind_held(child, was) & 3 == KIND_DIR;
+        if folder {
+            self.trees.push(child.to_vec());
+        }
+        if folder || was.is_none() {
+            self.drop_over_subtree(child);
+        }
+        if let Some(c) = was {
+            self.kill_subtree(c);
+        }
     }
 
     /// Add an entry and, if it is a directory, its subtree (`scan`, read
     /// ahead by `fetch`; scanned here if missing).
     fn add_new(&mut self, path: Vec<u8>, e: OEnt, scan: Option<Vec<Listing>>) {
         let is_dir = e.kind & 3 == KIND_DIR && e.kind & FLAG_MOUNT == 0;
+        // (Another applied since may have added a folder by its name, which
+        // it was a moment ago.)
+        self.drop_over_subtree(&path);
         self.put(path.clone(), e);
         if !is_dir {
             return;
@@ -464,6 +634,18 @@ impl Live {
         }
         out
     }
+}
+
+/// The name of a listing's entry `i`.
+fn name_in(l: &Listing, i: u32) -> &[u8] {
+    let r = &l.ents[i as usize];
+    &l.names[r.name_off as usize..][..r.name_len as usize]
+}
+
+/// The path and value of `i`, listed in `p`.
+fn found(p: &[u8], l: &Listing, i: u32) -> (Vec<u8>, OEnt) {
+    let (r, name) = (&l.ents[i as usize], name_in(l, i));
+    (join(p, name), OEnt::new(name, r.kind, r.size, r.mtime))
 }
 
 /// Threads for bulk lstat: path lookups scale further than opens do.
@@ -583,6 +765,288 @@ pub(crate) mod tests {
         assert_eq!(live.over.keys().filter(|k| k.starts_with(&root)).map(rel).collect::<Vec<_>>(), ["/swap"]);
         live.trees.sort();
         assert_eq!(live.trees.iter().map(rel).collect::<Vec<_>>(), ["/sub", "/swap"]);
+    }
+
+    /// Everything alive under `root`: path (from it), kind, size, date.
+    fn alive(live: &Live, root: &[u8]) -> BTreeMap<String, (u8, u64, u32)> {
+        let mut out = BTreeMap::new();
+        for_each_path(&live.to_listings(), b"/", |p, r| {
+            if let Some(rel) = p.strip_prefix(root).filter(|rel| !rel.is_empty()) {
+                // (A folder's own date isn't kept up: only what's in it is.)
+                let folder = r.kind & 3 == KIND_DIR;
+                let was = out.insert(String::from_utf8_lossy(rel).into_owned(), (r.kind & 3, if folder { 0 } else { r.size }, if folder { 0 } else { r.mtime }));
+                assert!(was.is_none(), "{} is held twice", String::from_utf8_lossy(&p));
+            }
+        });
+        out
+    }
+
+    /// Files and folders made, changed, removed, renamed and swapped for one
+    /// another at random; the folders FSEvents would tell of listed and
+    /// applied together, in any order: the index holds what's on the disk.
+    #[test]
+    fn follows_the_disk() {
+        let d = std::env::temp_dir().join(format!("fsearch-follow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut roll = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        // (Names where a folder's own contents sort among its neighbours':
+        // "a.b" < "a/b" < "a0", and ones apart by case would be the same.)
+        let names = ["a", "a.b", "a0", "a b", "b", "ba", "c", "z-1", "é", "名"];
+        let mut live = Live::new(base_for(&root));
+        let mut swaps = 0;
+        for round in 0..150 {
+            let mut told = std::collections::BTreeSet::new();
+            for _ in 0..=roll(12) {
+                let mut at = d.clone();
+                for _ in 0..roll(4) {
+                    let next = at.join(names[roll(names.len())]);
+                    if next.is_dir() {
+                        at = next;
+                    }
+                }
+                let (it, other) = (at.join(names[roll(names.len())]), d.join(names[roll(names.len())]));
+                told.insert(at.clone());
+                match roll(7) {
+                    // Two folders in each other's place, all at once. (Where
+                    // that can't be told, the engine doesn't wait: see `Seen`.)
+                    6 if it.is_dir() && other.is_dir() && !other.starts_with(&it) && !it.starts_with(&other) => {
+                        let known = |p: &std::path::Path| live.seen.has(p.as_os_str().as_encoded_bytes());
+                        if known(&at) && known(&d) {
+                            let aside = d.join("aside");
+                            for (from, to) in [(&it, &aside), (&other, &it), (&aside, &other)] {
+                                std::fs::rename(from, to).unwrap();
+                            }
+                            swaps += 1;
+                            told.insert(d.clone());
+                        }
+                    }
+                    0 | 1 if !it.is_dir() => std::fs::write(&it, "x".repeat(roll(5000))).unwrap(),
+                    2 if !it.exists() => {
+                        // A folder with folders: FSEvents tells of each.
+                        std::fs::create_dir_all(it.join("in/deep")).unwrap();
+                        std::fs::write(it.join("in/file"), "x").unwrap();
+                        told.extend([it.clone(), it.join("in"), it.join("in/deep")]);
+                    }
+                    3 if it.is_dir() => std::fs::remove_dir_all(&it).unwrap(),
+                    3 | 4 if it.is_file() => {
+                        std::fs::remove_file(&it).unwrap();
+                        if roll(2) == 0 {
+                            std::fs::create_dir(&it).unwrap();
+                        }
+                    }
+                    5 if it.exists() && !other.starts_with(&it) && !other.exists() => {
+                        std::fs::rename(&it, &other).unwrap();
+                        told.insert(d.clone());
+                    }
+                    _ => {}
+                }
+            }
+            let mut told: Vec<Vec<u8>> = told.into_iter().map(|p| p.into_os_string().into_encoded_bytes()).collect();
+            for i in (1..told.len()).rev() {
+                told.swap(i, roll(i + 1));
+            }
+            let fetched: Vec<Fetched> = told.iter().map(|p| live.fetch(p, roll(20) == 0)).collect();
+            for f in fetched {
+                live.apply(f);
+            }
+            assert_eq!(alive(&live, &root), alive(&Live::new(base_for(&root)), &root), "round {round}");
+            // Now and then, folded into the base.
+            if roll(15) == 0 {
+                let seen = std::mem::take(&mut live.seen);
+                live = Live::new(Index::build(live.to_listings(), 0, 0, b""));
+                live.seen = seen;
+            }
+        }
+        assert!(swaps >= 10, "{swaps}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A folder swapped for another of the same name, the one they're in
+    /// listed only after both renames: the index has what's in it now. (Listed
+    /// before, so its inode's known: the engine sees to that.)
+    #[test]
+    fn swapped_for_another() {
+        let d = std::env::temp_dir().join(format!("fsearch-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for f in ["dist/js/old", "next/js/new"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let mut live = Live::new(base_for(&root));
+        assert!(!live.seen.has(&root));
+        live.apply_dir(&root, false);
+        assert!(live.seen.has(&root) && live.over.is_empty());
+        for round in 0..3 {
+            live.apply_dir(&join(&root, b"dist"), false);
+            for (from, to) in [("dist", "dist.old"), ("next", "dist"), ("dist.old", "next")] {
+                std::fs::rename(d.join(from), d.join(to)).unwrap();
+            }
+            live.trees.clear();
+            live.apply_dir(&root, false);
+            let (dist, next) = if round % 2 == 0 { ("new", "old") } else { ("old", "new") };
+            let now = ["/dist".into(), "/dist/js".into(), format!("/dist/js/{dist}"), "/next".into(), "/next/js".into(), format!("/next/js/{next}")];
+            assert_eq!(alive(&live, &root).into_keys().collect::<Vec<_>>(), now);
+            // (Its files' contents are read again too.)
+            assert!(live.trees.contains(&join(&root, b"dist")));
+            // (Which folders the other one had says nothing of this one's.)
+            assert!(!live.seen.has(&join(&root, b"dist")));
+            // Nothing's done again for one that's as it was.
+            live.trees.clear();
+            live.apply_dir(&root, false);
+            assert!(live.trees.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The same, the folder they're in not listed since F2 started: told by
+    /// when they were moved. Not again and again, nor of an old move.
+    #[test]
+    fn swapped_unseen() {
+        let d = std::env::temp_dir().join(format!("fsearch-unseen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for f in ["dist/js/old", "next/js/new", "other/file"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let as_of = |secs: u32| {
+            let mut live = Live::new(base_for(&root));
+            live.synced_at = secs;
+            live
+        };
+        let now = crate::query::now_secs();
+        let (mut live, mut later) = (as_of(now), as_of(now + 1000));
+        for (from, to) in [("dist", "dist.old"), ("next", "dist")] {
+            std::fs::rename(d.join(from), d.join(to)).unwrap();
+        }
+        live.apply_dir(&root, false);
+        let held = ["/dist", "/dist.old", "/dist.old/js", "/dist.old/js/old", "/dist/js", "/dist/js/new", "/other", "/other/file"];
+        assert_eq!(alive(&live, &root).into_keys().collect::<Vec<_>>(), held);
+        assert!(!live.trees.contains(&join(&root, b"other")));
+        live.trees.clear();
+        live.apply_dir(&root, false);
+        assert!(live.trees.is_empty());
+        later.apply_dir(&root, false);
+        assert!(!later.trees.contains(&join(&root, b"dist")));
+        // One moved in from elsewhere, in the other's place.
+        let mut live = as_of(now);
+        std::fs::create_dir_all(d.join("other/far/in")).unwrap();
+        live.apply_dir(&join(&root, b"other"), false);
+        std::fs::rename(d.join("dist"), d.join("other/away")).unwrap();
+        std::fs::rename(d.join("other/far"), d.join("dist")).unwrap();
+        live.apply_dir(&root, false);
+        assert!(alive(&live, &root).contains_key("/dist/in") && !alive(&live, &root).contains_key("/dist/js"));
+        // Only its access changed: nothing's read again.
+        let mut live = as_of(now);
+        std::fs::set_permissions(d.join("other"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::write(d.join("file"), "x").unwrap();
+        live.apply_dir(&root, false);
+        assert!(live.over.contains_key(&join(&root, b"file")) && !live.trees.contains(&join(&root, b"other")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Nothing's left of a folder that was something else a moment before,
+    /// listed in between.
+    #[test]
+    fn nothing_left_behind() {
+        let d = std::env::temp_dir().join(format!("fsearch-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let at = |name: &str| join(&root, name.as_bytes());
+        let mut live = Live::new(base_for(&root));
+        // Unpacked under another name first, as packages are: that one told
+        // of, then renamed before the folder it's in is listed.
+        std::fs::create_dir(d.join(".tmp")).unwrap();
+        std::fs::write(d.join(".tmp/file"), "x").unwrap();
+        live.apply_dir(&at(".tmp"), false);
+        std::fs::rename(d.join(".tmp"), d.join("pkg")).unwrap();
+        live.apply_dir(&root, false);
+        assert_eq!(alive(&live, &root).into_keys().collect::<Vec<_>>(), ["/pkg", "/pkg/file"]);
+        assert!(!live.over.keys().any(|k| k.starts_with(&at(".tmp"))));
+        // A new folder and one in it, listed as the inner one becomes a file.
+        std::fs::create_dir_all(d.join("s/x")).unwrap();
+        std::fs::write(d.join("s/x/y"), "x").unwrap();
+        let outer = live.fetch(&root, false);
+        std::fs::remove_dir_all(d.join("s/x")).unwrap();
+        std::fs::write(d.join("s/x"), "x").unwrap();
+        let inner = live.fetch(&at("s"), false);
+        live.apply(outer);
+        live.apply(inner);
+        assert_eq!(alive(&live, &root).into_keys().collect::<Vec<_>>(), ["/pkg", "/pkg/file", "/s", "/s/x"]);
+        assert!(!live.over.contains_key(&at("s/x/y")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A folder that can't be read has been looked at too (else each change
+    /// in it has all that's waiting applied), and what's held in it stays.
+    #[test]
+    fn seen_though_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("fsearch-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("locked/in")).unwrap();
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let locked = join(&root, b"locked");
+        let mode = |m| std::fs::set_permissions(d.join("locked"), std::fs::Permissions::from_mode(m)).unwrap();
+        let mut live = Live::new(base_for(&root));
+        mode(0);
+        live.apply_dir(&locked, false);
+        assert!(live.seen.has(&locked) && live.over.is_empty() && live.dead_count == 0);
+        // One that's gone hasn't.
+        mode(0o755);
+        std::fs::remove_dir_all(d.join("locked")).unwrap();
+        live.apply_dir(&locked, false);
+        assert!(!live.seen.has(&locked) && alive(&live, &root).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Folders seen are kept to a limit, the latest of them.
+    #[test]
+    fn seen_to_a_limit() {
+        let mut seen = Seen::default();
+        for i in 0..3 * SEEN_DIRS {
+            seen.put(format!("/{i}").as_bytes(), vec![(1, 1); 40]);
+        }
+        assert!(seen.dirs.len() <= SEEN_DIRS && seen.inodes <= SEEN_INODES && seen.dirs.len() > SEEN_INODES / 40 / 3);
+        assert_eq!(seen.inodes, 40 * seen.dirs.len());
+        assert!(seen.has(format!("/{}", 3 * SEEN_DIRS - 1).as_bytes()) && !seen.has(b"/0"));
+        seen.put(b"/a", Vec::new());
+        seen.put(b"/a/b/c", vec![(1, 1)]);
+        seen.put(b"/a.b", Vec::new());
+        seen.forget_subtree(b"/a");
+        assert!(!seen.has(b"/a") && !seen.has(b"/a/b/c") && seen.has(b"/a.b"));
+        seen.put(b"/many", vec![(1, 1); SEEN_INODES]);
+        assert!(!seen.has(b"/many") && seen.has(b"/a.b"));
+    }
+
+    /// What's right in a folder, in order, stepping over what's in its own.
+    #[test]
+    fn right_in_a_folder() {
+        let mut live = Live::new(Index::build(vec![Listing::default()], 0, 0, b""));
+        for p in ["/h/a", "/h/a.b", "/h/a/1", "/h/a/2/3", "/h/a0", "/h/b/c", "/h/d", "/ha", "/g/x"] {
+            live.put(p.into(), OEnt::new(p.as_bytes(), walk::KIND_FILE, 1, 1));
+        }
+        let names = |p: &str| live.over_children(p.as_bytes()).0.into_iter().map(|(n, _)| String::from_utf8_lossy(n).into_owned()).collect::<Vec<_>>();
+        assert_eq!(names("/h"), ["a", "a.b", "a0", "d"]);
+        assert_eq!(live.over_children(b"/h").1, [b"b"], "held only by what's in it");
+        assert_eq!(names("/h/a"), ["1"]);
+        assert_eq!(names("/"), ["ha"]);
+        assert!(names("/h/a/2/3").is_empty());
     }
 
     /// A recursive event on a mount point (/dev here) doesn't crawl the

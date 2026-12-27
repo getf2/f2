@@ -142,7 +142,7 @@ fn scan_from(root: &[u8], threads: usize, disk: bool, guarded: bool) -> Vec<List
         if disk {
             yield_to_searches();
         }
-        list_fd(fd, &mut l);
+        list_fd(fd, &mut l, None);
     }
     // A folder holding no folder (most new ones) needs no pool: its threads
     // cost ~120 us of CPU a scan, most of what a burst of new folders costs.
@@ -188,8 +188,37 @@ pub fn list_one(path: &[u8]) -> Option<Listing> {
 /// (Finder2) `list_one`, of a folder someone is looking at: one `SKIP`
 /// holds too (see `scan_open`).
 pub fn list_open(path: &[u8]) -> Option<Listing> {
+    list_noting(path, &mut Noting { dates: false, all: Vec::new() })
+}
+
+/// (Finder2) A folder in a folder that's listed, noted to tell it from
+/// another of the same name.
+pub struct Within {
+    /// Its place in the listing.
+    pub at: u32,
+    pub inode: u64,
+    /// (With `dates`:) when it was renamed, or something else about it
+    /// changed (its ctime), if that's later than what's in it did (its
+    /// mtime); or 0.
+    pub changed: u32,
+    /// And whether that was it being moved here from another folder.
+    pub came: bool,
+}
+
+/// (Finder2) `list_one`, noting its folders too, in the listing's order.
+pub fn list_folders(path: &[u8], dates: bool) -> Option<(Listing, Vec<Within>)> {
+    let mut folders = Noting { dates, all: Vec::new() };
+    if blocked(path) { None } else { list_noting(path, &mut folders).map(|l| (l, folders.all)) }
+}
+
+struct Noting {
+    dates: bool,
+    all: Vec<Within>,
+}
+
+fn list_noting(path: &[u8], folders: &mut Noting) -> Option<Listing> {
     let mut l = Listing { id: 0, names: Vec::new(), ents: Vec::new() };
-    if !list_into(path, &mut l) {
+    if !list_into(path, &mut l, Some(folders)) {
         return None;
     }
     for e in &mut l.ents {
@@ -230,7 +259,7 @@ fn finish_dir<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, id: u32, ctx: &
     if ctx.disk {
         yield_to_searches();
     }
-    list_fd(fd, &mut l);
+    list_fd(fd, &mut l, None);
     descend(s, fd, path, l, ctx);
 }
 
@@ -317,22 +346,25 @@ fn rd64(b: &[u8], at: usize) -> u64 {
 }
 
 /// Returns false if the directory could not be opened.
-fn list_into(path: &[u8], l: &mut Listing) -> bool {
+fn list_into(path: &[u8], l: &mut Listing, folders: Option<&mut Noting>) -> bool {
     let Ok(cpath) = CString::new(path) else { return false };
     let fd = unsafe { libc::open(cpath.as_ptr(), OPEN_DIR) };
     if fd < 0 {
         return false;
     }
-    list_fd(fd, l);
+    list_fd(fd, l, folders);
     unsafe { libc::close(fd) };
     true
 }
 
-fn list_fd(fd: i32, l: &mut Listing) {
+fn list_fd(fd: i32, l: &mut Listing, mut folders: Option<&mut Noting>) {
     let mut al: libc::attrlist = unsafe { std::mem::zeroed() };
     al.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
     al.commonattr =
         libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME | ATTR_CMN_ERROR | libc::ATTR_CMN_OBJTYPE | libc::ATTR_CMN_MODTIME | libc::ATTR_CMN_FLAGS;
+    if let Some(f) = &folders {
+        al.commonattr |= libc::ATTR_CMN_FILEID | if f.dates { libc::ATTR_CMN_CHGTIME | libc::ATTR_CMN_ADDEDTIME } else { 0 };
+    }
     al.dirattr = libc::ATTR_DIR_ENTRYCOUNT | libc::ATTR_DIR_MOUNTSTATUS;
     al.fileattr = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_DATALENGTH;
     BUF.with_borrow_mut(|buf| {
@@ -357,14 +389,14 @@ fn list_fd(fd: i32, l: &mut Listing) {
             let mut p = 0usize;
             for _ in 0..n {
                 let len = rd32(buf, p) as usize;
-                parse_entry(&buf[p..p + len], l);
+                parse_entry(&buf[p..p + len], l, folders.as_deref_mut());
                 p += len;
             }
         }
     });
 }
 
-fn parse_entry(b: &[u8], l: &mut Listing) {
+fn parse_entry(b: &[u8], l: &mut Listing, folders: Option<&mut Noting>) {
     let common = rd32(b, 4);
     let dirattr = rd32(b, 12);
     let fileattr = rd32(b, 16);
@@ -390,9 +422,16 @@ fn parse_entry(b: &[u8], l: &mut Listing) {
         };
         f += 4;
     }
-    let mut mtime = 0u32;
+    let time = |f: usize| (rd64(b, f) as i64, rd64(b, f + 8) as i64);
+    let secs = |t: (i64, i64)| t.0.clamp(0, u32::MAX as i64) as u32;
+    let (mut modified, mut changed) = ((0, 0), (0, 0));
     if common & libc::ATTR_CMN_MODTIME != 0 {
-        mtime = (rd64(b, f) as i64).clamp(0, u32::MAX as i64) as u32;
+        modified = time(f);
+        f += 16;
+    }
+    let mtime = secs(modified);
+    if common & libc::ATTR_CMN_CHGTIME != 0 {
+        changed = time(f);
         f += 16;
     }
     let mut flags = 0;
@@ -402,6 +441,19 @@ fn parse_entry(b: &[u8], l: &mut Listing) {
             kind |= FLAG_HIDDEN;
         }
         f += 4;
+    }
+    let mut inode = None;
+    if common & libc::ATTR_CMN_FILEID != 0 {
+        inode = Some(rd64(b, f));
+        f += 8;
+    }
+    let mut came = false;
+    if common & libc::ATTR_CMN_ADDEDTIME != 0 {
+        // Moved, it's added and changed at once, 3 to 15 us apart. (Copied
+        // or unpacked: 100 us at the least, what's in it coming between.)
+        let added = time(f);
+        came = (0..50_000).contains(&((changed.0 - added.0).saturating_mul(1_000_000_000).saturating_add(changed.1 - added.1)));
+        f += 16;
     }
     if dirattr & libc::ATTR_DIR_ENTRYCOUNT != 0 {
         if rd32(b, f) == 0 && flags & SF_FIRMLINK == 0 {
@@ -432,6 +484,14 @@ fn parse_entry(b: &[u8], l: &mut Listing) {
     }
     if name.is_empty() || name.len() > u16::MAX as usize {
         return;
+    }
+    // (Not a mounted volume's: it isn't in the index.)
+    if let (Some(folders), Some(inode)) = (folders, inode)
+        && kind & 3 == KIND_DIR
+        && kind & FLAG_MOUNT == 0
+    {
+        let changed = if changed > modified { secs(changed) } else { 0 };
+        folders.all.push(Within { at: l.ents.len() as u32, inode, changed, came });
     }
     l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size, mtime, child: NONE });
     l.names.extend_from_slice(name);

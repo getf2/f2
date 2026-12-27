@@ -191,7 +191,7 @@ fn main() {
         gpui_kit::init(cx);
         style::load_fonts(cx);
         Theme::sync_system_appearance(None, cx);
-        cx.set_global(settings::Settings::load());
+        settings::Settings::init(cx);
         cx.set_global(browser::Shared { search });
         finder::bind_keys(cx);
         browser::init(cx);

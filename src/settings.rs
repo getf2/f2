@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use gpui::{App, Global};
 use serde::{Deserialize, Serialize};
@@ -821,6 +822,43 @@ fn moved_in(support: &Path) -> PathBuf {
     new
 }
 
+/// Saves the settings one at a time, the newest last: of several changes
+/// waiting for the disk, only the newest is written.
+struct Saver {
+    waiting: Mutex<Option<Settings>>,
+    writing: Mutex<()>,
+}
+
+static SAVER: Saver = Saver::new();
+
+impl Saver {
+    const fn new() -> Saver {
+        Saver { waiting: Mutex::new(None), writing: Mutex::new(()) }
+    }
+
+    /// `settings` are the ones to save: whether to call `save` for them (or
+    /// a call that hasn't got to it yet will take them).
+    fn changed(&self, settings: Settings) -> bool {
+        self.waiting.lock().unwrap().replace(settings).is_none()
+    }
+
+    /// Write what's waiting, if anything still is, after what's being
+    /// written.
+    fn save(&self, path: &Path) {
+        let _one = self.writing.lock().unwrap();
+        let Some(settings) = self.waiting.lock().unwrap().take() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(&settings) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(tmp, path);
+            }
+        }
+    }
+}
+
 impl Settings {
     pub fn load() -> Settings {
         std::fs::read(file()).ok().and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok()).map(Settings::migrated).unwrap_or_default()
@@ -843,25 +881,21 @@ impl Settings {
         cx.global::<Settings>()
     }
 
+    /// The settings as they were kept, for the app; changed as it quits,
+    /// they're saved before it's gone.
+    pub fn init(cx: &mut App) {
+        cx.set_global(Settings::load());
+        // (Asked once the windows are closed, as closing one can change them.)
+        cx.on_app_quit(|_| async { SAVER.save(&file()) }).detach();
+    }
+
     /// Change the settings and save them.
     pub fn update(cx: &mut App, f: impl FnOnce(&mut Settings)) {
         f(cx.global_mut::<Settings>());
-        let settings = cx.global::<Settings>().clone();
         // (Off the main thread: it's a small file, but a disk can be slow.)
-        cx.background_executor()
-            .spawn(async move {
-                let path = file();
-                if let Some(dir) = path.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                if let Ok(json) = serde_json::to_vec_pretty(&settings) {
-                    let tmp = path.with_extension("json.tmp");
-                    if std::fs::write(&tmp, json).is_ok() {
-                        let _ = std::fs::rename(tmp, path);
-                    }
-                }
-            })
-            .detach();
+        if SAVER.changed(cx.global::<Settings>().clone()) {
+            cx.background_executor().spawn(async { SAVER.save(&file()) }).detach();
+        }
     }
 
     /// How `dir` is shown: as it was last, else the default.
@@ -912,6 +946,59 @@ mod tests {
         // And with neither, F2's is the one to make.
         std::fs::remove_dir_all(&support).unwrap();
         assert_eq!(super::moved_in(&support), new);
+    }
+
+    #[test]
+    fn newest_saved_last() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use super::Saver;
+        let dir = std::env::temp_dir().join(format!("f2-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("settings.json");
+        let saved = || std::fs::read(&file).ok().map(|b| serde_json::from_slice::<Settings>(&b).expect("whole").recent_servers.len());
+        let saver = Saver::new();
+        let changed = |n: usize| saver.changed(Settings { recent_servers: vec![String::new(); n], ..Settings::default() });
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut last = 0;
+                while !done.load(Ordering::SeqCst) {
+                    let now = saved().unwrap_or(0);
+                    assert!(now >= last, "{now} saved over {last}");
+                    last = now;
+                }
+            });
+            // Bursts of changes, each saved on a thread of its own, as
+            // `Settings::update` does: whatever order they get to run in.
+            let mut n = 0;
+            let mut stale = Vec::new();
+            for burst in 1..=60 {
+                let mut saves = Vec::new();
+                for _ in 0..burst {
+                    n += 1;
+                    if changed(n) {
+                        saves.push(s.spawn(|| saver.save(&file)));
+                    }
+                }
+                saves.into_iter().for_each(|t| t.join().unwrap());
+                if saved() != Some(n) {
+                    stale.push(n);
+                }
+            }
+            done.store(true, Ordering::SeqCst);
+            reader.join().unwrap();
+            assert!(stale.is_empty(), "the newest, once they're all done: not {stale:?}");
+        });
+
+        // Changes waiting for one save: that saves the last of them, and as
+        // F2 quits, one that hasn't started yet is saved there and then.
+        assert!(changed(1) && !changed(2) && !changed(3));
+        saver.save(&file);
+        assert_eq!(saved(), Some(3));
+        std::fs::remove_file(&file).unwrap();
+        saver.save(&file);
+        assert_eq!(saved(), None, "nothing new, nothing written");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

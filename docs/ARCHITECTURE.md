@@ -140,6 +140,13 @@ Behind Settings › Advanced › "Turn on beta features" till they're done.
   while the screen's asleep; `src/macos/monitor.m` its menu bar item and its menu,
   drawn in one view that's only there while it's open;
   `src/settings_window/monitor.rs` its settings.
+- `src/desktops.rs` switching desktops without the slide: which one a
+  shortcut means (never past the last), macOS's own shortcuts with the
+  same keys off meanwhile, and the keys let go if macOS stops obeying;
+  `src/macos/desktops.m` the desktops there are and the swipe the Dock is
+  told of (adapted from
+  [InstantSpaceSwitcher](https://github.com/jurplel/InstantSpaceSwitcher),
+  MIT); `src/settings_window/desktops.rs` its settings.
 
 ## The app
 

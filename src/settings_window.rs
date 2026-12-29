@@ -13,6 +13,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use crate::settings::{CrashReports, QuickScreen, Quicklink, Settings, Snippet};
 use crate::style::{Palette, SEMIBOLD, glass, symbol};
 
+mod desktops;
 mod dictation;
 mod extensions;
 mod folder_rules;
@@ -40,7 +41,7 @@ pub fn open_quick_open(cx: &mut App) {
 
 /// Settings, at a section: "snippets", "quicklinks", "windows",
 /// "search", "rules", "screenshots", "dictation", "typing", "notch",
-/// "monitor" (else General).
+/// "monitor", "desktops" (else General).
 pub fn open_at(section: &str, cx: &mut App) {
     let tab = match section {
         "snippets" => Tab::Snippets,
@@ -56,6 +57,7 @@ pub fn open_at(section: &str, cx: &mut App) {
         "terminal" => Tab::Terminal,
         "notch" => Tab::Notch,
         "monitor" => Tab::Monitor,
+        "desktops" => Tab::Desktops,
         _ => Tab::General,
     };
     open_on(Some(tab), cx);
@@ -129,6 +131,7 @@ enum Tab {
     Notch,
     Monitor,
     Windows,
+    Desktops,
     Screenshots,
     Rules,
     Extensions,
@@ -324,6 +327,7 @@ impl Tab {
             Tab::Notch => ("Notch", "macbook", 0x1d1d1f),
             Tab::Monitor => ("System Monitor", "waveform.path.ecg", crate::monitor::COLOR),
             Tab::Windows => ("Windows", "macwindow.on.rectangle", crate::commands::WINDOWS),
+            Tab::Desktops => ("Desktops", "rectangle.split.3x1.fill", crate::commands::WINDOWS),
             Tab::Screenshots => ("Screenshots", "camera.viewfinder", crate::commands::SCREENSHOTS),
             Tab::Rules => ("Folder Rules", "wand.and.stars", folder_rules::COLOR),
             Tab::Extensions => ("Extensions", "puzzlepiece.extension.fill", 0x5e5ce6),
@@ -336,10 +340,10 @@ impl Tab {
 
     /// Not finished yet: there with Settings' beta features on.
     fn beta(self) -> bool {
-        matches!(self, Tab::Typing | Tab::Terminal | Tab::Monitor)
+        matches!(self, Tab::Typing | Tab::Terminal | Tab::Monitor | Tab::Desktops)
     }
 
-    const ALL: [Tab; 19] = [
+    const ALL: [Tab; 20] = [
         Tab::General,
         Tab::QuickOpen,
         Tab::Keyboard,
@@ -352,6 +356,7 @@ impl Tab {
         Tab::Notch,
         Tab::Monitor,
         Tab::Windows,
+        Tab::Desktops,
         Tab::Screenshots,
         Tab::Rules,
         Tab::Extensions,
@@ -794,6 +799,10 @@ impl SettingsWindow {
         self.recording = what;
         crate::hotkeys::suspend(on);
         crate::typing::suspend(on);
+        crate::desktops::recording(match &self.recording {
+            Some(Recording::Key(what)) => Some(what.as_ref()),
+            _ => None,
+        });
         crate::keymap::suspend(on, cx);
         if on {
             window.focus(&self.focus, cx);
@@ -1926,6 +1935,7 @@ impl Render for SettingsWindow {
                 .into_any_element(),
             Tab::Snippets => self.render_snippets(&settings, window, cx),
             Tab::Windows => self.render_windows(&settings, window, cx),
+            Tab::Desktops => self.render_desktops(&settings, window, cx),
             Tab::Search => self.render_search(window, cx),
             Tab::Sidebar => {
                 let sb = settings.sidebar.clone();
@@ -2008,7 +2018,7 @@ impl Render for SettingsWindow {
                         .pl(px(24.))
                         .text_size(px(11.))
                         .text_color(palette.secondary)
-                        .child("What isn't finished yet, to try: Typing (Icelandic, Korean and English on ABC, without switching), a terminal that comes down from the notch, and how your Mac's doing in the menu bar. Each has its own place in Settings, marked Beta. They may change, or go."),
+                        .child("What isn't finished yet, to try: Typing (Icelandic, Korean and English on ABC, without switching), a terminal that comes down from the notch, how your Mac's doing in the menu bar, and switching desktops without the slide. Each has its own place in Settings, marked Beta. They may change, or go."),
                 )
                 .into_any_element(),
         };

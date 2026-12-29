@@ -33,7 +33,12 @@ impl Global for Taken {}
 pub fn init(cx: &mut App) {
     let mut registered: Option<BTreeMap<String, String>> = None;
     let mut register = move |cx: &mut App| {
-        let wanted = Settings::get(cx).shortcuts.clone();
+        let settings = Settings::get(cx);
+        let mut wanted = settings.shortcuts.clone();
+        // (The desktops' are in beta.)
+        if !crate::desktops::on(settings) {
+            wanted.retain(|what, _| crate::desktops::Go::by_key(what).is_none());
+        }
         if registered.as_ref() == Some(&wanted) {
             return;
         }
@@ -77,6 +82,10 @@ pub fn pressed(id: u32, cx: &mut App) -> bool {
 
 /// Do what a shortcut's for.
 pub fn run(what: &str, cx: &mut App) {
+    // (First: it's to be at once.)
+    if let Some(go) = crate::desktops::Go::by_key(what) {
+        return crate::desktops::go(go, cx);
+    }
     let settings = Settings::get(cx);
     if let Some(path) = what.strip_prefix("open:") {
         open(Path::new(path), cx);
@@ -197,7 +206,7 @@ fn section(key: &str, c: &Command) -> &'static str {
         "Quick Open"
     } else if prefixed(&["shot:"]) {
         "Screenshots"
-    } else if prefixed(&["window:"]) || key == "windows" {
+    } else if prefixed(&["window:", "desktop:"]) || key == "windows" {
         "Windows"
     } else if prefixed(&["dev:"]) {
         "Developer"

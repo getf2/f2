@@ -119,6 +119,11 @@ unsafe extern "C" {
     fn nf_window_set(x: f64, y: f64, w: f64, h: f64) -> bool;
     fn nf_window_full_screen() -> bool;
     fn nf_window_drag(keys: u64) -> bool;
+    fn nf_desktops(kinds: *mut i32, max: i32, at: *mut i32, display: *mut u64) -> i32;
+    fn nf_desktop_swipe(right: bool, times: i32) -> bool;
+    fn nf_macos_key(id: i32, code: *mut u32, flags: *mut u32) -> bool;
+    fn nf_macos_key_set(id: i32, on: bool);
+    fn nf_mouse_held() -> bool;
     fn nf_askpass(prompt: *const c_char, kind: *const c_char) -> *mut c_char;
     fn nf_js_host() -> i32;
     fn nf_extension_fetch(request: *const c_char, allowed: *const c_char) -> *mut c_char;
@@ -1135,6 +1140,47 @@ pub fn window_full_screen() -> bool {
 /// 0: off). False if it can't be yet: no Accessibility.
 pub fn window_drag(keys: u64) -> bool {
     unsafe { nf_window_drag(keys) }
+}
+
+/// The desktops (Spaces) of the display the pointer's on, first to last:
+/// each one's kind (0: a desktop, else an app in full screen), and which is
+/// on. `display`: a number that's its own.
+pub struct Desktops {
+    pub kinds: Vec<i32>,
+    pub at: usize,
+    pub display: u64,
+}
+
+pub fn desktops() -> Option<Desktops> {
+    let (mut kinds, mut at, mut display) = ([0; 64], 0, 0);
+    let n = unsafe { nf_desktops(kinds.as_mut_ptr(), kinds.len() as i32, &mut at, &mut display) };
+    (n > 0).then(|| Desktops { kinds: kinds[..n as usize].to_vec(), at: at as usize, display })
+}
+
+/// Go so many desktops right, or left, at once (see desktops.m). Never past
+/// the last: the Dock can hang.
+pub fn desktop_swipe(right: bool, times: usize) -> bool {
+    unsafe { nf_desktop_swipe(right, times as i32) }
+}
+
+/// The keys of macOS's own shortcut `id`, as `hotkeys::parse` has them (a
+/// key code, and Carbon's modifiers); None if it's off.
+pub fn macos_key(id: i32) -> Option<(u32, u32)> {
+    let (mut code, mut flags) = (0, 0);
+    let on = unsafe { nf_macos_key(id, &mut code, &mut flags) };
+    // (CGEventFlags' bits, as Carbon's.)
+    let modifiers = [(1 << 20, 0x100), (1 << 17, 0x200), (1 << 19, 0x800), (1 << 18, 0x1000)].into_iter().filter(|(flag, _)| flags & flag != 0).map(|(_, m)| m).sum();
+    on.then_some((code, modifiers))
+}
+
+/// Turn macOS's own shortcut `id` off while F2's open, or on again.
+pub fn macos_key_set(id: i32, on: bool) {
+    unsafe { nf_macos_key_set(id, on) }
+}
+
+/// Whether a mouse button's down.
+pub fn mouse_held() -> bool {
+    unsafe { nf_mouse_held() }
 }
 
 /// Each screen's room for windows (less the menu bar and the Dock), and

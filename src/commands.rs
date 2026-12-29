@@ -176,6 +176,8 @@ pub enum Run {
     Mode(crate::quick_panel::Mode),
     ClearClipboard,
     Window(crate::windows::Place),
+    /// Another desktop, without the slide.
+    Desktop(crate::desktops::Go),
     /// A quicklink, its "{query}" filled: a web address or a path.
     Quicklink(String),
     /// Quick Open's field set to this (a quicklink's keyword, to type what
@@ -541,6 +543,16 @@ fn catalog() -> Vec<(&'static str, Command)> {
     for place in crate::windows::Place::ALL {
         let key = format!("window:{}", place.key());
         all.push((place.words(), command(key, place.title().into(), "Window", "Command", Icon::Tile(place.symbol(), WINDOWS), Run::Window(place))));
+    }
+    if crate::desktops::available() {
+        for go in crate::desktops::Go::all(crate::desktops::count()) {
+            let (symbol, words) = go.about();
+            all.push((words, command(go.key(), go.title(), "Without the slide", "Command", Icon::Tile(symbol, WINDOWS), Run::Desktop(go))));
+        }
+        all.push((
+            "desktops spaces workspaces switch shortcuts slide animation instant|desktop settings|switch desktops|spaces",
+            command("desktop-settings".into(), "Desktop Settings".into(), crate::APP_NAME, "Command", Icon::Tile("rectangle.split.3x1.fill", WINDOWS), Run::SettingsAt("desktops")),
+        ));
     }
     for tool in crate::dev::Tool::ALL {
         let (title, words, symbol) = tool.about();
@@ -1324,6 +1336,14 @@ pub fn run(run: Run, cx: &mut App) -> bool {
                 macos::given_back(cx.background_executor()).await;
                 cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
                 cx.update(|cx| crate::windows::apply(place, cx));
+            })
+            .detach();
+        }
+        Run::Desktop(go) => {
+            // (Once the panel's gone: it'd come along.)
+            cx.spawn(async move |cx| {
+                macos::given_back(cx.background_executor()).await;
+                cx.update(|cx| crate::desktops::go(go, cx));
             })
             .detach();
         }

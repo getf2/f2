@@ -20,6 +20,7 @@ mod commands;
 mod continuity;
 mod currency;
 mod dates;
+mod desktops;
 mod dev;
 mod devices;
 mod dictation;
@@ -248,6 +249,7 @@ fn main() {
         continuity::init(cx);
         clips::init(cx);
         windows::init(cx);
+        desktops::init(cx);
         snippets::init(cx);
         dictation::init(cx);
         typing::init(cx);

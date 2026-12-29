@@ -354,6 +354,16 @@ more detail.
 - **Light**: a look every 2 seconds (or 1, or 5), by one low-priority thread, and none while the screen's asleep. Apps are only looked at while the menu's open.
 -->
 
+<!-- Switching desktops at once is in builds but in beta: there only with Settings › Advanced › "Turn on beta features", till it's out. Then take this comment away (and Tab::beta's Desktops, and settings' beta gate in desktops.rs).
+
+## Desktops
+- **Switch desktops without the slide** (Settings › Desktops): the next, the one before, or straight to any of the first nine, at once. Reduce Motion stays as it is, so web pages and apps still move.
+- **macOS's own keys, in one click** (⌃← ⌃→, ⌃1, ⌃2…), or record your own. macOS's shortcuts with the same keys are off while F2 is open, and back when it quits.
+- Quick Open has them too ("desktop 2", "next desktop"). Apps in full screen count as the next or the one before, as in Mission Control.
+- With more than one display, they switch the one the pointer's on. Swiping on the trackpad still slides.
+- After [InstantSpaceSwitcher](https://github.com/jurplel/InstantSpaceSwitcher), by jurplel.
+-->
+
 ## The notch
 - **What's going on, in the notch**, like Alcove (Settings › Notch, off at first): the black of the notch grows out to the sides to show a timer counting down, the stopwatch, a screen recording, dictation listening, or what Music or Spotify is playing (its artwork, once F2 may ask the app, and bars that move while it plays).
 - **Notes come down from it** instead of the corner: a timer done, text copied, a permission missing. Click one to open what it links to.

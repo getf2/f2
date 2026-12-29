@@ -8,6 +8,7 @@ fn main() {
         "src/macos/drawing.m",
         "src/macos/drag.m",
         "src/macos/dragout.m",
+        "src/macos/desktops.m",
         "src/macos/devices.m",
         "src/macos/files.m",
         "src/macos/icons.m",

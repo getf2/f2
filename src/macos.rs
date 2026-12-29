@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use gpui::{Hsla, RenderImage, Rgba, Size, size};
-use image::{Frame, ImageBuffer};
+use image::{Frame, ImageBuffer, RgbaImage};
 
 unsafe extern "C" {
     fn nf_file_icon(path: *const c_char, px: u32) -> *mut u8;
@@ -762,13 +762,29 @@ pub fn thumbnail(path: &Path, px: u32) -> Option<RenderImage> {
 
 /// An SF Symbol `pt` points tall in `color`, drawn at `scale` pixels per
 /// point; with its size in points. `weight` as `NSFontWeight` (0 regular,
-/// 0.23 medium, 0.3 semibold).
-pub fn symbol(name: &str, pt: f32, weight: f32, color: Hsla, scale: f32) -> Option<(RenderImage, Size<f32>)> {
+/// 0.23 medium, 0.3 semibold). `trimmed`: without the empty edges macOS has
+/// around it, which aren't the same on each side.
+pub fn symbol(name: &str, pt: f32, weight: f32, color: Hsla, scale: f32, trimmed: bool) -> Option<(RenderImage, Size<f32>)> {
     let name = CString::new(name).ok()?;
     let Rgba { r, g, b, a } = color.to_rgb();
     let (mut w, mut h) = (0, 0);
     let data = unsafe { nf_symbol(name.as_ptr(), pt, weight, scale, [r, g, b, a].as_ptr(), &mut w, &mut h) };
-    Some((into_image(data, w, h)?, size(w as f32 / scale, h as f32 / scale)))
+    let mut pixels = straight(data, w, h)?;
+    if trimmed {
+        let (x, y, w, h) = drawn_in(&pixels)?;
+        pixels = image::imageops::crop_imm(&pixels, x, y, w, h).to_image();
+    }
+    let (w, h) = pixels.dimensions();
+    Some((RenderImage::new(vec![Frame::new(pixels)]), size(w as f32 / scale, h as f32 / scale)))
+}
+
+/// Where there's anything in a picture: x, y, width and height.
+fn drawn_in(pixels: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
+    let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, _) in pixels.enumerate_pixels().filter(|(_, _, p)| p[3] > 0) {
+        (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x + 1), bottom.max(y + 1));
+    }
+    (right > left).then(|| (left, top, right - left, bottom - top))
 }
 
 /// The system's named colors for light or dark (see `nf_system_colors` for
@@ -821,6 +837,10 @@ pub fn available_bytes(path: &Path) -> Option<u64> {
 /// Take a malloc'd premultiplied BGRA buffer from the `.m` side; GPUI wants
 /// straight alpha.
 fn into_image(data: *mut u8, w: u32, h: u32) -> Option<RenderImage> {
+    Some(RenderImage::new(vec![Frame::new(straight(data, w, h)?)]))
+}
+
+fn straight(data: *mut u8, w: u32, h: u32) -> Option<RgbaImage> {
     if data.is_null() {
         return None;
     }
@@ -835,8 +855,7 @@ fn into_image(data: *mut u8, w: u32, h: u32) -> Option<RenderImage> {
             }
         }
     }
-    let buffer = ImageBuffer::from_raw(w, h, pixels)?;
-    Some(RenderImage::new(vec![Frame::new(buffer)]))
+    ImageBuffer::from_raw(w, h, pixels)
 }
 
 fn joined(paths: &[PathBuf]) -> Option<CString> {
@@ -2722,6 +2741,26 @@ pub fn region_code() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    /// The X of a round button is as far from its left as from its right, and
+    /// from its top as from its bottom, to a quarter of a point.
+    #[test]
+    fn a_trimmed_symbol_is_in_the_middle() {
+        for scale in [1., 2.] {
+            let (image, size) = super::symbol("xmark", 10., 0.3, gpui::white(), scale, true).unwrap();
+            let (w, h) = (image.size(0).width.0 as usize, image.size(0).height.0 as usize);
+            assert_eq!((w as f32 / scale, h as f32 / scale), (size.width, size.height));
+            assert!(w % 2 == 0 && h % 2 == 0, "{w} by {h} at {scale}: not to be centered in an even button");
+            let alpha: Vec<f32> = image.as_bytes(0).unwrap().chunks_exact(4).map(|p| p[3] as f32).collect();
+            let (mut across, mut down) = (0., 0.);
+            for (at, a) in alpha.iter().enumerate() {
+                (across, down) = (across + a * ((at % w) as f32 + 0.5), down + a * ((at / w) as f32 + 0.5));
+            }
+            let all: f32 = alpha.iter().sum();
+            let off = ((across / all - w as f32 / 2.) / scale, (down / all - h as f32 / 2.) / scale);
+            assert!(off.0.abs() < 0.25 && off.1.abs() < 0.25, "{off:?} points off at {scale}, {w} by {h}");
+        }
+    }
 
     /// Finder's script compiles (compiled only: nothing's asked of Finder),
     /// quotes and backslashes in names and all.

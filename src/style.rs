@@ -143,7 +143,7 @@ pub fn tag_rgb(n: u8) -> Option<u32> {
     })
 }
 
-type SymbolKey = (&'static str, u32, u32, u32, [u32; 4]);
+type SymbolKey = (&'static str, u32, u32, u32, [u32; 4], bool);
 
 thread_local! {
     /// Drawn once per name, size, weight, color and scale (a few dozen).
@@ -152,13 +152,23 @@ thread_local! {
 
 /// An SF Symbol, `pt` points tall, in `color`.
 pub fn symbol(name: &'static str, pt: f32, weight: f32, color: Hsla, window: &Window) -> AnyElement {
+    drawn_symbol(name, pt, weight, color, false, window)
+}
+
+/// The same without the empty edges macOS has around it: to be right in the
+/// middle of something small.
+pub fn trimmed_symbol(name: &'static str, pt: f32, weight: f32, color: Hsla, window: &Window) -> AnyElement {
+    drawn_symbol(name, pt, weight, color, true, window)
+}
+
+fn drawn_symbol(name: &'static str, pt: f32, weight: f32, color: Hsla, trimmed: bool, window: &Window) -> AnyElement {
     let scale = window.scale_factor();
     let quantize = |v: f32| (v * 1000.) as u32;
-    let key = (name, quantize(pt), quantize(weight), quantize(scale), [color.h, color.s, color.l, color.a].map(quantize));
+    let key = (name, quantize(pt), quantize(weight), quantize(scale), [color.h, color.s, color.l, color.a].map(quantize), trimmed);
     let drawn = SYMBOLS.with_borrow_mut(|symbols| {
         symbols
             .entry(key)
-            .or_insert_with(|| macos::symbol(name, pt, weight, color, scale).map(|(image, size)| (Arc::new(image), size)))
+            .or_insert_with(|| macos::symbol(name, pt, weight, color, scale, trimmed).map(|(image, size)| (Arc::new(image), size)))
             .clone()
     });
     match drawn {

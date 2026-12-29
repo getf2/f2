@@ -30,7 +30,7 @@ use crate::listing::Entry;
 use crate::macos::{self, AppWindow};
 use crate::quick_panel::{self, kept_icon};
 use crate::settings::{Settings, SwitchLook, SwitchSize};
-use crate::style::{Palette, SEMIBOLD, symbol};
+use crate::style::{Palette, SEMIBOLD, trimmed_symbol};
 use crate::switcher::{self, Holds, Keys, Press};
 
 const RADIUS: f32 = 18.;
@@ -644,7 +644,7 @@ impl SwitchPanel {
                 .invisible()
                 .group_hover("window", |s| s.visible())
                 .hover(|s| s.bg(rgb(0xff453a)))
-                .child(symbol("xmark", 10., SEMIBOLD, white(), window))
+                .child(trimmed_symbol("xmark", 10., SEMIBOLD, white(), window))
                 .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                     // (Not the window under it, to go to. And a double click
                     // closes one, not the one that's come to be there too.)

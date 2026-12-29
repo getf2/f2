@@ -98,6 +98,7 @@ unsafe extern "C" {
     fn nf_panel_present(view: *mut std::ffi::c_void, key: bool);
     fn nf_panel_prepare(view: *mut std::ffi::c_void, radius: f64, height: f64);
     fn nf_panel_prepare_centered(view: *mut std::ffi::c_void, radius: f64, width: f64, height: f64);
+    fn nf_panel_fit_centered(view: *mut std::ffi::c_void, width: f64, height: f64);
     fn nf_window_picture(number: u32, best: bool, w: *mut u32, h: *mut u32) -> *mut u8;
     fn nf_screen_with_pointer() -> u32;
     fn nf_screen_with_front_window() -> u32;
@@ -1108,6 +1109,11 @@ pub fn panel_prepare_centered(view: *mut std::ffi::c_void, radius: f64, width: f
     unsafe { nf_panel_prepare_centered(view, radius, width, height) }
 }
 
+/// Now this size, still in the middle.
+pub fn panel_fit_centered(view: *mut std::ffi::c_void, width: f64, height: f64) {
+    unsafe { nf_panel_fit_centered(view, width, height) }
+}
+
 /// A panel made hidden drawn now, then put in front: on screen whole.
 pub fn panel_present(view: *mut std::ffi::c_void, key: bool) {
     unsafe { nf_panel_present(view, key) }
@@ -1671,6 +1677,8 @@ unsafe extern "C" {
     fn nf_front_pid() -> i32;
     fn nf_windows() -> *mut c_char;
     fn nf_window_focus(pid: i32, number: u32) -> bool;
+    fn nf_window_closable(pid: i32, number: u32) -> bool;
+    fn nf_window_close(pid: i32, number: u32) -> bool;
     fn nf_post_copy();
     fn nf_pasteboard_changes() -> std::ffi::c_long;
     fn nf_panel_took_from() -> i32;
@@ -2624,6 +2632,18 @@ pub fn watch_fronts(changed: extern "C" fn()) {
 /// whether it's still there. Not on the main thread.
 pub fn focus_window(pid: i32, id: u32) -> bool {
     unsafe { nf_window_focus(pid, id) }
+}
+
+/// Whether an app's window has a close button to press. Not on the main
+/// thread.
+pub fn window_closable(pid: i32, id: u32) -> bool {
+    unsafe { nf_window_closable(pid, id) }
+}
+
+/// Press it: true once the window's gone, false if it isn't within a second
+/// (it asks to save first, say). Not on the main thread.
+pub fn close_window(pid: i32, id: u32) -> bool {
+    unsafe { nf_window_close(pid, id) }
 }
 
 /// The app in front, and the one Quick Open took the keyboard from (0:

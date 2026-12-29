@@ -64,18 +64,32 @@ void nf_panel_prepare(void *view, double radius, double height) {
     setup(view, radius, frame, NO);
 }
 
+// `width` by `height` in the middle of the panel's screen.
+static NSRect centered(void *view, double width, double height) {
+    NSRect frame = [(__bridge NSView *)view window].frame;
+    // (By where it was made: hidden, it may have no screen yet.)
+    NSScreen *screen = NSScreen.mainScreen;
+    for (NSScreen *s in NSScreen.screens) {
+        if (NSPointInRect(NSMakePoint(NSMidX(frame), NSMidY(frame)), s.frame)) screen = s;
+    }
+    NSRect on = screen.visibleFrame;
+    return NSMakeRect(round(NSMidX(on) - width / 2), round(NSMidY(on) - height / 2), width, height);
+}
+
 // And one in the middle of its screen, `width` by `height` (Switch Window's
 // pictures).
 void nf_panel_prepare_centered(void *view, double radius, double width, double height) {
     @autoreleasepool {
-        NSRect frame = [(__bridge NSView *)view window].frame;
-        // (By where it was made: hidden, it may have no screen yet.)
-        NSScreen *screen = NSScreen.mainScreen;
-        for (NSScreen *s in NSScreen.screens) {
-            if (NSPointInRect(NSMakePoint(NSMidX(frame), NSMidY(frame)), s.frame)) screen = s;
-        }
-        NSRect on = screen.visibleFrame;
-        setup(view, radius, NSMakeRect(round(NSMidX(on) - width / 2), round(NSMidY(on) - height / 2), width, height), NO);
+        setup(view, radius, centered(view, width, height), NO);
+    }
+}
+
+// That one, now this size.
+void nf_panel_fit_centered(void *view, double width, double height) {
+    @autoreleasepool {
+        NSWindow *window = [(__bridge NSView *)view window];
+        [window setFrame:centered(view, width, height) display:YES];
+        [window invalidateShadow];
     }
 }
 

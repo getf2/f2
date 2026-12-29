@@ -21,6 +21,7 @@ typedef struct {
     CFArrayRef (*displays)(int);
     uint64_t (*current)(int, CFStringRef);
     CFArrayRef (*of_windows)(int, int, CFArrayRef);
+    CFArrayRef (*with)(int, uint32_t, CFArrayRef, uint32_t, uint64_t *, uint64_t *);
     bool (*key_on)(int);
     int (*key_set)(int, bool);
     int (*key_get)(int, uint16_t *, uint16_t *, uint32_t *);
@@ -36,6 +37,7 @@ static const SkyLight *skylight(void) {
       s.displays = dlsym(lib, "SLSCopyManagedDisplaySpaces");
       s.current = dlsym(lib, "SLSManagedDisplayGetCurrentSpace");
       s.of_windows = dlsym(lib, "SLSCopySpacesForWindows");
+      s.with = dlsym(lib, "SLSCopyWindowsWithOptionsAndTags");
       s.key_on = dlsym(lib, "SLSIsSymbolicHotKeyEnabled");
       s.key_set = dlsym(lib, "SLSSetSymbolicHotKeyEnabled");
       s.key_get = dlsym(lib, "SLSGetSymbolicHotKeyValue");
@@ -119,6 +121,26 @@ int32_t nf_window_desktop(uint32_t number) {
         }
         return found;
     }
+}
+
+// The windows that are up, on any desktop of any display: not those their
+// app closed and keeps for later, which the window server still has, and
+// still says are on a desktop. nil if macOS won't say.
+NSSet<NSNumber *> *nf_windows_up(void) {
+    const SkyLight *s = skylight();
+    if (!s->connection || !s->displays || !s->with) return nil;
+    int connection = s->connection();
+    NSArray *displays = CFBridgingRelease(s->displays(connection));
+    if (![displays isKindOfClass:NSArray.class]) return nil;
+    NSMutableArray<NSNumber *> *desktops = [NSMutableArray array];
+    for (NSDictionary *display in displays) {
+        for (NSDictionary *desktop in display[@"Spaces"]) {
+            if (desktop[@"id64"]) [desktops addObject:desktop[@"id64"]];
+        }
+    }
+    uint64_t set = 0, clear = 0;
+    NSArray *up = desktops.count ? CFBridgingRelease(s->with(connection, 0, (__bridge CFArrayRef)desktops, 2, &set, &clear)) : nil;
+    return [up isKindOfClass:NSArray.class] && up.count ? [NSSet setWithArray:up] : nil;
 }
 
 // Whether System Settings has macOS's own shortcut `id` on. (Never touched

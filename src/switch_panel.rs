@@ -8,6 +8,10 @@
 //! once it's shown (a quick press only switches), some 10 ms each; till a
 //! window's is in, the one from last time, kept a few minutes, or its app's
 //! icon.
+//!
+//! The pointer on a window shows a button that closes it. The panel stays up,
+//! for the next; and then letting go of the keys leaves you where you are
+//! (`SwitchPanel::staying`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -26,7 +30,7 @@ use crate::listing::Entry;
 use crate::macos::{self, AppWindow};
 use crate::quick_panel::{self, kept_icon};
 use crate::settings::{Settings, SwitchLook, SwitchSize};
-use crate::style::Palette;
+use crate::style::{Palette, SEMIBOLD, symbol};
 use crate::switcher::{self, Holds, Keys, Press};
 
 const RADIUS: f32 = 18.;
@@ -138,6 +142,10 @@ struct Tile {
     app: Option<Entry>,
     /// Where it is, if it's not here.
     away: Option<SharedString>,
+    /// It has a close button (once that's looked up).
+    closes: bool,
+    /// Its close button's been pressed.
+    closing: bool,
 }
 
 impl Tile {
@@ -149,7 +157,7 @@ impl Tile {
             w if w.elsewhere => Some("Another Desktop"),
             _ => None,
         };
-        Tile { app: Entry::from_path(window.path.clone()), away: away.map(Into::into), window }
+        Tile { app: Entry::from_path(window.path.clone()), away: away.map(Into::into), closes: false, closing: false, window }
     }
 
     fn title(&self) -> SharedString {
@@ -174,6 +182,12 @@ struct Layout {
     rows: Vec<Range<usize>>,
     /// How many rows there's room for.
     room: usize,
+}
+
+/// The one `by` on from the first of `n`, or, if that isn't `here`, from
+/// before it.
+fn from_first(here: bool, by: isize, n: usize) -> usize {
+    (by - isize::from(!here)).rem_euclid(n.max(1) as isize) as usize
 }
 
 /// How wide a row of these is.
@@ -257,6 +271,9 @@ struct SwitchPanel {
     selected: usize,
     /// So many on from the window you're in, picked once they're listed.
     steps: isize,
+    /// A window was closed: none's picked, and letting go stays here, till
+    /// one is by the keys.
+    staying: bool,
     /// The keys were let go (or Return pressed): it switches once they're
     /// listed.
     let_go: bool,
@@ -294,6 +311,7 @@ impl SwitchPanel {
             listed: false,
             selected: 0,
             steps,
+            staying: false,
             let_go: false,
             layout: Layout::default(),
             from: 0,
@@ -321,35 +339,47 @@ impl SwitchPanel {
         if self.tiles.is_empty() {
             return cx.notify();
         }
-        // (The one before the window you're in; none on this desktop, on
-        // from before the first.)
-        let here = self.tiles[0].away.is_none();
-        self.selected = (self.steps - isize::from(!here)).rem_euclid(self.tiles.len() as isize) as usize;
-        let (w, h) = (f32::from(self.screen.width), f32::from(self.screen.height));
-        // (Not all the way across a wide screen: too far to look.)
-        let most = ((w * 0.9).min(h * 1.7) - 2. * PAD, h * 0.8 - 2. * PAD);
-        self.layout = if self.pictures() {
-            let tall = match self.size {
-                SwitchSize::Small => 110.,
-                SwitchSize::Medium => 160.,
-                SwitchSize::Large => 230.,
-            };
-            Layout::of(&self.tiles.iter().map(Tile::shape).collect::<Vec<_>>(), most, tall, LEAST_PICTURE, HEADER + 2. * INSET)
-        } else {
-            let tall = match self.size {
-                SwitchSize::Small => 56.,
-                SwitchSize::Medium => 84.,
-                SwitchSize::Large => 120.,
-            };
-            Layout::of(&vec![1.; self.tiles.len()], (most.0, most.1 - CAPTION), tall, LEAST_ICON, 2. * INSET)
-        };
-        self.reveal();
+        self.selected = self.from_here(self.steps);
+        self.lay_out(false);
         self.name_desktops(cx);
         // (Those that are gone, their pictures too.)
         let there: HashSet<u32> = self.tiles.iter().map(|t| t.window.id).collect();
         let gone = cx.default_global::<Pictures>().0.extract_if(|id, _| !there.contains(id)).map(|(_, image)| image).collect();
         crate::icons::free(gone, cx);
         cx.notify();
+    }
+
+    /// The one `by` on from the window you're in: the first. (None on this
+    /// desktop: from before the first.)
+    fn from_here(&self, by: isize) -> usize {
+        from_first(self.tiles.first().is_some_and(|t| t.away.is_none()), by, self.tiles.len())
+    }
+
+    /// Where they go: as big as Settings say, or, laid out `again` with fewer,
+    /// as big as they were and no wider (from two rows into one long one,
+    /// they'd all be somewhere else).
+    fn lay_out(&mut self, again: bool) {
+        let before = again.then(|| (self.layout.tall, self.layout.width()));
+        let (w, h) = (f32::from(self.screen.width), f32::from(self.screen.height));
+        // (Not all the way across a wide screen: too far to look.)
+        let most = (before.map_or((w * 0.9).min(h * 1.7) - 2. * PAD, |b| b.1), h * 0.8 - 2. * PAD);
+        let tall = before.map(|b| b.0);
+        self.layout = if self.pictures() {
+            let set = match self.size {
+                SwitchSize::Small => 110.,
+                SwitchSize::Medium => 160.,
+                SwitchSize::Large => 230.,
+            };
+            Layout::of(&self.tiles.iter().map(Tile::shape).collect::<Vec<_>>(), most, tall.unwrap_or(set), LEAST_PICTURE, HEADER + 2. * INSET)
+        } else {
+            let set = match self.size {
+                SwitchSize::Small => 56.,
+                SwitchSize::Medium => 84.,
+                SwitchSize::Large => 120.,
+            };
+            Layout::of(&vec![1.; self.tiles.len()], (most.0, most.1 - CAPTION), tall.unwrap_or(set), LEAST_ICON, 2. * INSET)
+        };
+        self.reveal();
     }
 
     /// Which desktop each of those on another is on.
@@ -376,7 +406,9 @@ impl SwitchPanel {
 
     /// Its shortcut pressed again: `by` windows on.
     fn next(&mut self, by: isize, cx: &mut Context<Self>) {
-        if self.listed {
+        if self.staying && !self.tiles.is_empty() {
+            self.pick(self.from_here(by), cx);
+        } else if self.listed {
             self.pick((self.selected as isize + by).rem_euclid(self.tiles.len().max(1) as isize) as usize, cx);
         } else {
             self.steps += by;
@@ -385,6 +417,7 @@ impl SwitchPanel {
 
     fn pick(&mut self, at: usize, cx: &mut Context<Self>) {
         self.selected = at;
+        self.staying = false;
         self.reveal();
         cx.notify();
     }
@@ -395,11 +428,12 @@ impl SwitchPanel {
         self.from = self.from.clamp((row + 1).saturating_sub(self.layout.room), row);
     }
 
-    /// The pointer's on one: picked, once it's moved.
+    /// The pointer's on one: picked, once it's moved. (Not once one's been
+    /// closed: it's on its way to the next's button, or off.)
     fn point(&mut self, at: usize, pointer: Point<Pixels>, cx: &mut Context<Self>) {
         let first = *self.pointer.get_or_insert(pointer);
         self.pointing |= (pointer.x - first.x).abs() + (pointer.y - first.y).abs() > px(2.);
-        if self.pointing && self.selected != at {
+        if self.pointing && !self.staying && self.selected != at {
             self.pick(at, cx);
         }
     }
@@ -428,6 +462,67 @@ impl SwitchPanel {
         })
         .detach();
         self.take_pictures(cx);
+        self.look_up_buttons(cx);
+    }
+
+    /// Which can be closed. (A millisecond or three each, more for one that
+    /// can't: not for a quick press.)
+    fn look_up_buttons(&self, cx: &mut Context<Self>) {
+        let ids: Vec<(i32, u32)> = self.tiles.iter().map(|t| (t.window.pid, t.window.id)).collect();
+        let found = cx.background_executor().spawn(async move { ids.into_iter().filter(|(pid, id)| macos::window_closable(*pid, *id)).map(|(_, id)| id).collect::<HashSet<_>>() });
+        cx.spawn(async move |this, cx| {
+            let closable = found.await;
+            this.update(cx, |this, cx| {
+                for tile in &mut this.tiles {
+                    tile.closes = closable.contains(&tile.window.id);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Its close button clicked: closed, the panel staying up. One that
+    /// won't (it asks to save, say) is picked: let go, and you're there.
+    fn close_window(&mut self, id: u32, cx: &mut Context<Self>) {
+        let Some(tile) = self.tiles.iter_mut().find(|t| t.window.id == id && !t.closing) else { return };
+        tile.closing = true;
+        let pid = tile.window.pid;
+        self.staying = true;
+        cx.notify();
+        let closing = cx.background_executor().spawn(async move { macos::close_window(pid, id) });
+        cx.spawn(async move |this, cx| {
+            let gone = closing.await;
+            this.update(cx, |this, cx| {
+                let Some(at) = this.tiles.iter().position(|t| t.window.id == id) else { return };
+                if gone {
+                    return this.closed(at, cx);
+                }
+                this.tiles[at].closing = false;
+                if this.staying {
+                    this.pick(at, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The one at `at` is gone: the rest closer together, as big as they
+    /// were.
+    fn closed(&mut self, at: usize, cx: &mut Context<Self>) {
+        let tile = self.tiles.remove(at);
+        let picture = cx.default_global::<Pictures>().0.remove(&tile.window.id);
+        crate::icons::free(picture.into_iter().collect(), cx);
+        // (What's picked stays picked; if that's what went, the next.)
+        self.selected = (self.selected - usize::from(self.selected > at)).min(self.tiles.len().saturating_sub(1));
+        self.lay_out(true);
+        let (view, (w, h)) = (self.view, self.measure());
+        // (A task, as in `appear`.)
+        cx.spawn(async move |_, _| macos::panel_fit_centered(view, w as f64, h as f64)).detach();
+        cx.notify();
     }
 
     /// Each window as it is now, the one picked first; each shown as it's
@@ -478,6 +573,10 @@ impl SwitchPanel {
 
     /// To the one at `at`.
     fn choose(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // (On its way out.)
+        if self.tiles.get(at).is_some_and(|t| t.closing) {
+            return;
+        }
         let chosen = self.tiles.get(at).map(|t| Run::FocusWindow { pid: t.window.pid, id: t.window.id, here: t.away.is_none() });
         self.close(window, cx);
         if let Some(run) = chosen {
@@ -521,23 +620,58 @@ impl SwitchPanel {
         Some(div().px(px(7.)).py(px(2.)).rounded(px(6.)).bg(black().opacity(0.62)).text_size(px(11.)).line_height(px(15.)).text_color(white()).child(away))
     }
 
-    fn render_tile(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// Closes it: on its picture's corner, while the pointer's on it.
+    fn close_button(&self, tile: &Tile, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let id = tile.window.id;
+        (tile.closes && !tile.closing).then(|| {
+            div()
+                .id(("close", id as usize))
+                .role(Role::Button)
+                .aria_label(format!("Close {}", tile.title()))
+                .size(px(24.))
+                .rounded_full()
+                // (Dark whatever's under it, as `away`, with an edge for a
+                // dark picture.)
+                .bg(black().opacity(0.62))
+                .border_1()
+                .border_color(white().opacity(0.28))
+                .flex()
+                .items_center()
+                .justify_center()
+                .invisible()
+                .group_hover("window", |s| s.visible())
+                .hover(|s| s.bg(rgb(0xff453a)))
+                .child(symbol("xmark", 10., SEMIBOLD, white(), window))
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    // (Not the window under it, to go to. And a double click
+                    // closes one, not the one that's come to be there too.)
+                    cx.stop_propagation();
+                    if e.click_count() < 2 {
+                        this.close_window(id, cx);
+                    }
+                }))
+        })
+    }
+
+    fn render_tile(&self, at: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (tile, palette) = (&self.tiles[at], self.palette);
-        let on = at == self.selected;
+        let on = at == self.selected && !self.staying;
+        let close = self.close_button(tile, window, cx);
         let (wide, tall) = (self.layout.widths[at] - 2. * INSET, self.layout.tall);
         let shown = if self.pictures() {
             // (The window's own shape, in the room there is.)
             let (w, h) = (wide.min(tall * tile.shape()), tall.min(wide / tile.shape()));
-            let window = div().relative().w(px(w)).h(px(h)).flex_shrink_0();
+            let shape = div().relative().w(px(w)).h(px(h)).flex_shrink_0();
             let picture = match cx.default_global::<Pictures>().0.get(&tile.window.id).cloned() {
                 // (Faded, if the window's not to be seen. A hairline round it: a
                 // dark window's lost on a dark panel, a white one on a light.)
-                Some(image) => window
+                Some(image) => shape
                     .child(img(image).size_full().object_fit(ObjectFit::Contain).rounded(px(6.)).when(tile.window.minimized || tile.window.hidden, |i| i.opacity(0.6)))
                     .child(div().absolute().inset_0().rounded(px(6.)).border_1().border_color(palette.label.opacity(0.14))),
-                None => window.rounded(px(6.)).bg(palette.label.opacity(0.06)).flex().items_center().justify_center().children(self.icon(tile, (tall * 0.4).round(), cx)),
+                None => shape.rounded(px(6.)).bg(palette.label.opacity(0.06)).flex().items_center().justify_center().children(self.icon(tile, (tall * 0.4).round(), cx)),
             }
-            .children(self.away(tile).map(|away| div().absolute().left(px(6.)).bottom(px(6.)).child(away)));
+            .children(self.away(tile).map(|away| div().absolute().left(px(6.)).bottom(px(6.)).child(away)))
+            .children(close.map(|close| close.absolute().right(px(6.)).top(px(6.))));
             div()
                 .flex()
                 .flex_col()
@@ -554,10 +688,11 @@ impl SwitchPanel {
                 .child(div().w(px(wide)).h(px(tall)).flex().items_center().justify_center().child(picture))
                 .into_any_element()
         } else {
-            div().size(px(tall)).children(self.icon(tile, tall, cx)).into_any_element()
+            div().relative().size(px(tall)).children(self.icon(tile, tall, cx)).children(close.map(|close| close.absolute().right(px(-5.)).top(px(-5.)))).into_any_element()
         };
         div()
-            .id(("window", at))
+            .id(("window", tile.window.id as usize))
+            .group("window")
             .role(Role::Button)
             .aria_label(tile.title())
             .w(px(self.layout.widths[at]))
@@ -567,9 +702,17 @@ impl SwitchPanel {
             .border_2()
             .border_color(if on { palette.accent } else { transparent_black() })
             .when(on, |d| d.bg(palette.label.opacity(0.09)))
+            .when(!on, |d| d.hover(|s| s.bg(palette.label.opacity(0.05))))
+            .when(tile.closing, |d| d.opacity(0.35))
             .child(shown)
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| this.point(at, e.position, cx)))
-            .on_click(cx.listener(move |this, _, window, cx| this.choose(at, window, cx)))
+            // (Not a double click's second, on the close button of one that
+            // was here.)
+            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                if e.click_count() < 2 {
+                    this.choose(at, window, cx);
+                }
+            }))
             .into_any_element()
     }
 }
@@ -579,7 +722,7 @@ impl Holds for SwitchPanel {
         for press in pressed {
             match press {
                 Press::Step(by) => self.next(by, cx),
-                Press::Row(by) if self.listed && !self.tiles.is_empty() => self.pick(self.layout.vertically(self.selected, by), cx),
+                Press::Row(by) if self.listed && !self.tiles.is_empty() && !self.staying => self.pick(self.layout.vertically(self.selected, by), cx),
                 Press::Row(by) => self.next(by, cx),
                 Press::Choose => self.let_go = true,
                 Press::Cancel => {
@@ -594,7 +737,7 @@ impl Holds for SwitchPanel {
             return false;
         }
         if self.let_go {
-            self.choose(self.selected, window, cx);
+            if self.staying { self.close(window, cx) } else { self.choose(self.selected, window, cx) }
             return true;
         }
         if shown {
@@ -609,9 +752,12 @@ impl Render for SwitchPanel {
         let palette = self.palette;
         let rows: Vec<Range<usize>> = self.layout.rows.iter().skip(self.from).take(self.layout.room).cloned().collect();
         let rows: Vec<AnyElement> =
-            rows.into_iter().map(|row| div().flex().justify_center().gap(px(GAP)).children(row.map(|at| self.render_tile(at, cx)).collect::<Vec<_>>()).into_any_element()).collect();
-        // (Under the icons: which window.)
+            rows.into_iter().map(|row| div().flex().justify_center().gap(px(GAP)).children(row.map(|at| self.render_tile(at, window, cx)).collect::<Vec<_>>()).into_any_element()).collect();
+        // (Under the icons: which window, if one's picked.)
         let caption = self.tiles.get(self.selected).filter(|_| !self.pictures()).map(|tile| {
+            if self.staying {
+                return div().h(px(CAPTION));
+            }
             // (Its app, unless that's its title too, and where it is.)
             let app = Some(tile.window.app.clone()).filter(|app| tile.title().as_ref() != app);
             let about = app.into_iter().chain(tile.away.as_ref().map(|away| away.to_string())).collect::<Vec<_>>().join(" · ");
@@ -650,7 +796,7 @@ impl Render for SwitchPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{GAP, INSET, Layout, WIDEST, across, broken};
+    use super::{GAP, INSET, Layout, WIDEST, across, broken, from_first};
 
     fn laid_out(n: usize, most: (f32, f32)) -> Layout {
         Layout::of(&vec![1.5; n], most, 160., 80., 40.)
@@ -706,6 +852,14 @@ mod tests {
         // One row: the next.
         let layout = laid_out(3, (1300., 800.));
         assert_eq!([layout.vertically(2, 1), layout.vertically(0, -1)], [0, 2]);
+    }
+
+    #[test]
+    fn on_from_where_you_are() {
+        assert_eq!([1, 2, -1].map(|by| from_first(true, by, 4)), [1, 2, 3]);
+        // No window here: the first is the one before.
+        assert_eq!([1, 2, -1].map(|by| from_first(false, by, 4)), [0, 1, 2]);
+        assert_eq!(from_first(false, 1, 0), 0);
     }
 
     /// A tall window's still wide enough for a title; a very wide one isn't

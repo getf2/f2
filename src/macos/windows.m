@@ -257,21 +257,22 @@ static NSArray<NSDictionary *> *ask_windows(pid_t pid) {
         AXUIElementRef window = (__bridge AXUIElementRef)item;
         CFTypeRef subrole = NULL, title = NULL, minimized = NULL;
         AXUIElementCopyAttributeValue(window, kAXSubroleAttribute, &subrole);
-        bool standard = subrole && CFEqual(subrole, kAXStandardWindowSubrole);
+        AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute, &minimized);
+        bool away = minimized && CFEqual(minimized, kCFBooleanTrue);
+        if (minimized) CFRelease(minimized);
+        // (Minimized, any window says it's a dialog.)
+        bool standard = subrole && (CFEqual(subrole, kAXStandardWindowSubrole) || (away && CFEqual(subrole, kAXDialogSubrole)));
         if (subrole) CFRelease(subrole);
         CGWindowID number = 0;
         if (!standard || _AXUIElementGetWindow(window, &number) != kAXErrorSuccess || !number) continue;
         AXUIElementCopyAttributeValue(window, kAXTitleAttribute, &title);
-        AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute, &minimized);
         NSString *named = title && CFGetTypeID(title) == CFStringGetTypeID() ? (__bridge NSString *)title : @"";
         [out addObject:@{
             @"id" : @(number),
             @"title" : [named copy],
-            // (As true or false: `&&`'s an int, boxed as 0 or 1.)
-            @"minimized" : (minimized && CFEqual(minimized, kCFBooleanTrue)) ? @YES : @NO,
+            @"minimized" : away ? @YES : @NO,
         }];
         if (title) CFRelease(title);
-        if (minimized) CFRelease(minimized);
     }
     CFRelease(windows);
     return out;
@@ -372,6 +373,9 @@ static NSArray<NSDictionary *> *take_own(void) {
     return out;
 }
 
+// The windows that are up, on any desktop (desktops.m).
+NSSet<NSNumber *> *nf_windows_up(void);
+
 // Each app's windows (Accessibility's: not panels or sheets), front to
 // back as they're stacked; then those minimized, or their app hidden, or
 // on another desktop. JSON: [{"pid", "id", "title", "app", "path",
@@ -413,6 +417,7 @@ char *nf_windows(void) {
         NSMutableSet<NSNumber *> *late = [NSMutableSet set];
         NSDictionary<NSNumber *, NSArray<NSDictionary *> *> *windows = answers(pids, start, late);
         NSSet<NSNumber *> *there = late.count ? [NSSet setWithArray:[everywhere valueForKey:(__bridge NSString *)kCGWindowNumber] ?: @[]] : nil;
+        NSSet<NSNumber *> *up = nf_windows_up();
         // (Apps that don't say they've any, games mostly, or not in time.)
         NSMutableSet<NSNumber *> *silent = [NSMutableSet set];
         for (NSRunningApplication *app in apps) {
@@ -425,6 +430,7 @@ char *nf_windows(void) {
                 // from this one.)
                 if (before && ![there containsObject:number]) continue;
                 bool minimized = [w[@"minimized"] boolValue] && !(before && at);
+                if (before && !at && !minimized && !app.hidden && up && ![up containsObject:number]) continue;
                 [found addObject:@{
                     @"pid" : pid,
                     @"id" : number,
@@ -457,6 +463,8 @@ char *nf_windows(void) {
             }
             NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
             if (!app || app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+            // (Closed, its app keeping it for later.)
+            if (!depth[number] && !app.hidden && up && ![up containsObject:number]) continue;
             [listed addObject:number];
             [found addObject:@{
                 @"pid" : @(pid),
@@ -515,7 +523,14 @@ static AXUIElementRef element_anywhere(pid_t pid, uint32_t number) {
         if (!element) continue;
         AXUIElementSetMessagingTimeout(element, 0.05);
         CGWindowID n = 0;
-        if (_AXUIElementGetWindow(element, &n) == kAXErrorSuccess && n == number) return element;
+        if (_AXUIElementGetWindow(element, &n) == kAXErrorSuccess && n == number) {
+            // (The window itself, not something in it.)
+            CFTypeRef role = NULL;
+            AXUIElementCopyAttributeValue(element, kAXRoleAttribute, &role);
+            bool window = role && CFEqual(role, kAXWindowRole);
+            if (role) CFRelease(role);
+            if (window) return element;
+        }
         CFRelease(element);
     }
     return NULL;
@@ -640,6 +655,114 @@ bool nf_window_focus(int32_t pid, uint32_t number) {
         }
         CFRelease(element);
         return done;
+    }
+}
+
+// The element of window `number` of app `pid`: in its app's list, or, on
+// another desktop, wherever it is. NULL if it has none (+1). (There, it has
+// one once anyone's asked for it while its desktop was on, as F2 does each
+// time you come to one; or if it's its app's main one, as one you've just
+// opened is.)
+static AXUIElementRef window_element(pid_t pid, uint32_t number) {
+    if (!AXIsProcessTrusted()) return NULL;
+    AXUIElementRef app = AXUIElementCreateApplication(pid), found = NULL;
+    AXUIElementSetMessagingTimeout(app, 0.5);
+    CFTypeRef windows = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, &windows) == kAXErrorSuccess && windows) {
+        for (id item in (__bridge NSArray *)windows) {
+            CGWindowID n = 0;
+            if (_AXUIElementGetWindow((__bridge AXUIElementRef)item, &n) != kAXErrorSuccess || n != number) continue;
+            found = (AXUIElementRef)CFRetain((__bridge CFTypeRef)item);
+            break;
+        }
+        CFRelease(windows);
+    }
+    CFTypeRef main = NULL;
+    CGWindowID n = 0;
+    if (!found && AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute, &main) == kAXErrorSuccess && main) {
+        if (_AXUIElementGetWindow((AXUIElementRef)main, &n) == kAXErrorSuccess && n == number) found = (AXUIElementRef)CFRetain(main);
+        CFRelease(main);
+    }
+    CFRelease(app);
+    return found ?: element_anywhere(pid, number);
+}
+
+// Its close button, if it has one that can be pressed (+1).
+static AXUIElementRef close_button(AXUIElementRef window) {
+    CFTypeRef button = NULL, on = NULL;
+    if (AXUIElementCopyAttributeValue(window, kAXCloseButtonAttribute, &button) != kAXErrorSuccess || !button) return NULL;
+    AXUIElementCopyAttributeValue((AXUIElementRef)button, kAXEnabledAttribute, &on);
+    bool off = on && CFEqual(on, kCFBooleanFalse);
+    if (on) CFRelease(on);
+    if (off) CFRelease(button);
+    return off ? NULL : (AXUIElementRef)button;
+}
+
+// (F2's own windows are AppKit's, on the main thread: see `nf_window_focus`.)
+static void with_own(uint32_t number, void (^then)(NSWindow *)) {
+    void (^run)(void) = ^{
+      NSWindow *w = [NSApp windowWithWindowNumber:number];
+      if (w) then(w);
+    };
+    if (NSThread.isMainThread) run();
+    else dispatch_sync(dispatch_get_main_queue(), run);
+}
+
+// Whether window `number` of app `pid` can be closed from here: it has a
+// close button (a game's mostly hasn't, that anyone's told of). Not on the
+// main thread.
+bool nf_window_closable(int32_t pid, uint32_t number) {
+    @autoreleasepool {
+        if (pid == getpid()) {
+            __block bool can = false;
+            with_own(number, ^(NSWindow *w) { can = (w.styleMask & NSWindowStyleMaskClosable) != 0; });
+            return can;
+        }
+        AXUIElementRef window = window_element(pid, number);
+        AXUIElementRef button = window ? close_button(window) : NULL;
+        if (button) CFRelease(button);
+        if (window) CFRelease(window);
+        return button != NULL;
+    }
+}
+
+// Close window `number` of app `pid`, by its own close button, wherever it
+// is: the app does what it does then (asks to save, say). True once it's
+// gone; false if it still isn't after a second. Not on the main thread.
+bool nf_window_close(int32_t pid, uint32_t number) {
+    @autoreleasepool {
+        // (An app may keep a closed window for later: then it's only not up.)
+        bool was = [nf_windows_up() containsObject:@(number)];
+        AXUIElementRef window = NULL;
+        if (pid == getpid()) {
+            with_own(number, ^(NSWindow *w) { [w performClose:nil]; });
+        } else {
+            window = window_element(pid, number);
+            AXUIElementRef button = window ? close_button(window) : NULL;
+            if (!button) {
+                if (window) CFRelease(window);
+                return false;
+            }
+            // (Not an answer to wait for: it may come once you've said
+            // whether to save.)
+            AXUIElementSetMessagingTimeout(button, 0.25);
+            AXUIElementPerformAction(button, kAXPressAction);
+            CFRelease(button);
+        }
+        bool gone = false;
+        for (CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + 1; !gone && CFAbsoluteTimeGetCurrent() < until;) {
+            @autoreleasepool {
+                NSArray *there = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, number));
+                CFTypeRef role = NULL;
+                NSSet<NSNumber *> *up = was ? nf_windows_up() : nil;
+                gone = !there.count || (up && ![up containsObject:@(number)])
+                    || (window && AXUIElementCopyAttributeValue(window, kAXRoleAttribute, &role) == kAXErrorInvalidUIElement);
+                if (role) CFRelease(role);
+            }
+            if (!gone) usleep(10000);
+        }
+        if (window) CFRelease(window);
+        return gone;
     }
 }
 

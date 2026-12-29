@@ -97,6 +97,8 @@ unsafe extern "C" {
     fn nf_panel_drag(view: *mut std::ffi::c_void, tallest: f64, home: f64, moved: extern "C" fn(f64, f64));
     fn nf_panel_present(view: *mut std::ffi::c_void, key: bool);
     fn nf_panel_prepare(view: *mut std::ffi::c_void, radius: f64, height: f64);
+    fn nf_panel_prepare_centered(view: *mut std::ffi::c_void, radius: f64, width: f64, height: f64);
+    fn nf_window_picture(number: u32, best: bool, w: *mut u32, h: *mut u32) -> *mut u8;
     fn nf_screen_with_pointer() -> u32;
     fn nf_screen_with_front_window() -> u32;
     fn nf_display_frame(display: u32, x: *mut f64, y: *mut f64, w: *mut f64, h: *mut f64);
@@ -1099,6 +1101,11 @@ pub fn panel_drag(view: *mut std::ffi::c_void, tallest: f32, home: f32, moved: e
 /// till `panel_present`.
 pub fn panel_prepare(view: *mut std::ffi::c_void, radius: f64, height: f64) {
     unsafe { nf_panel_prepare(view, radius, height) }
+}
+
+/// The same, `width` by `height`, in the middle of its screen.
+pub fn panel_prepare_centered(view: *mut std::ffi::c_void, radius: f64, width: f64, height: f64) {
+    unsafe { nf_panel_prepare_centered(view, radius, width, height) }
 }
 
 /// A panel made hidden drawn now, then put in front: on screen whole.
@@ -2566,6 +2573,11 @@ pub struct AppWindow {
     /// On another desktop.
     #[serde(default)]
     pub elsewhere: bool,
+    /// How big it is, in points (0: not known).
+    #[serde(default)]
+    pub w: f32,
+    #[serde(default)]
+    pub h: f32,
 }
 
 /// The apps' windows, front to back as they're stacked; then those
@@ -2585,6 +2597,16 @@ pub fn app_windows() -> Option<Vec<AppWindow>> {
 pub fn app_windows_ahead() -> std::thread::JoinHandle<Option<Vec<AppWindow>>> {
     unsafe { nf_windows_ahead() };
     std::thread::spawn(app_windows)
+}
+
+/// A window as it looks now, to fit `most` pixels (`best`: from all it has on
+/// a Retina screen, not one for each point). None if it can't be had: Screen
+/// Recording not allowed (it's not asked for here). About 10 ms: not on the
+/// main thread.
+pub fn window_picture(id: u32, best: bool, most: (u32, u32)) -> Option<RenderImage> {
+    let (mut w, mut h) = most;
+    let data = unsafe { nf_window_picture(id, best, &mut w, &mut h) };
+    into_image(data, w, h)
 }
 
 /// The window you're in, by its number.

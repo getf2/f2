@@ -2,7 +2,8 @@
 //! those on other desktops too, and gone to there at once (see
 //! `desktops`). With Settings' `switch_window_cmd_tab`, on ⌘Tab itself
 //! (and ⇧⌘Tab, back), macOS's own off while F2's open. (The list is Quick
-//! Open's: see quick_panel.rs's `Switching`.)
+//! Open's: see quick_panel.rs's `Switching`. In its other looks, pictures or
+//! icons in rows, it's a panel of its own: see `switch_panel`.)
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::{App, BorrowAppContext as _};
+use gpui::{AnyWindowHandle, App, BorrowAppContext as _, Context, WeakEntity, Window};
 
 use crate::macos::{self, AppWindow};
 use crate::settings::Settings;
@@ -34,6 +35,8 @@ pub struct Keys {
 pub enum Press {
     /// So many windows on.
     Step(isize),
+    /// So many rows down (in the list, windows on).
+    Row(isize),
     Choose,
     Cancel,
 }
@@ -57,8 +60,10 @@ impl Keys {
     fn press(self, key: i32, shift: bool) -> Option<Press> {
         Some(match key {
             k if k == self.key => Press::Step(if shift && self.held & SHIFT == 0 { -1 } else { 1 }),
-            124 | 125 => Press::Step(1),
-            123 | 126 | 50 => Press::Step(-1),
+            124 => Press::Step(1),
+            123 | 50 => Press::Step(-1),
+            125 => Press::Row(1),
+            126 => Press::Row(-1),
             36 | 76 => Press::Choose,
             53 => Press::Cancel,
             _ => return None,
@@ -91,6 +96,43 @@ impl Drop for Presses {
     fn drop(&mut self) {
         macos::switch_keys_done();
     }
+}
+
+/// How long the keys are held before anything's shown: a quick press only
+/// switches.
+const HELD: Duration = Duration::from_millis(60);
+
+/// What Switch Window's shown in, while its keys are held.
+pub trait Holds: Sized + 'static {
+    /// What was pressed since the last time, whether the keys still are, and
+    /// `shown`: for long enough to show it. True once it's over.
+    fn switch(&mut self, pressed: Vec<Press>, held: bool, shown: bool, window: &mut Window, cx: &mut Context<Self>) -> bool;
+}
+
+/// Have `panel` hear of the keys pressed while `keys` are held, till they're
+/// let go or it's over.
+pub fn hold<T: Holds>(keys: Keys, handle: AnyWindowHandle, panel: WeakEntity<T>, cx: &mut App) {
+    let presses = Presses::of(keys);
+    let since = Instant::now();
+    cx.spawn(async move |cx| {
+        loop {
+            // (Just as it's to be shown, once.)
+            let left = HELD.saturating_sub(since.elapsed());
+            let wait = Duration::from_millis(8);
+            cx.background_executor().timer(if left.is_zero() { wait } else { left.min(wait) }).await;
+            // (In this order: pressed, then let go.)
+            let held = keys.held();
+            let pressed = presses.take();
+            let done = handle.update(cx, |_, window, cx| {
+                panel.update(cx, |this, cx| this.switch(pressed, held, since.elapsed() >= HELD, window, cx))
+            });
+            // (Or gone: one was clicked.)
+            if !matches!(done, Ok(Ok(false))) {
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 /// The windows used, by number, the last used first.
@@ -246,7 +288,7 @@ mod tests {
     use crate::macos::AppWindow;
 
     fn w(id: u32) -> AppWindow {
-        AppWindow { pid: 1, id, title: id.to_string(), app: "App".into(), path: "/App.app".into(), minimized: false, hidden: false, elsewhere: false }
+        AppWindow { pid: 1, id, title: id.to_string(), app: "App".into(), path: "/App.app".into(), minimized: false, hidden: false, elsewhere: false, w: 800., h: 600. }
     }
     fn far(id: u32) -> AppWindow {
         AppWindow { elsewhere: true, ..w(id) }
@@ -269,6 +311,8 @@ mod tests {
         assert_eq!(cmd_tab.held, 0x100000);
         assert_eq!(cmd_tab.press(48, false), Some(Press::Step(1)));
         assert_eq!(cmd_tab.press(48, true), Some(Press::Step(-1)));
+        assert_eq!(cmd_tab.press(124, false), Some(Press::Step(1)));
+        assert_eq!(cmd_tab.press(126, false), Some(Press::Row(-1)));
         assert_eq!(cmd_tab.press(53, false), Some(Press::Cancel));
         // (⌘Q.)
         assert_eq!(cmd_tab.press(12, false), None);

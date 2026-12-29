@@ -153,6 +153,9 @@ Behind Settings › Advanced › "Turn on beta features" till they're done.
   `src/macos/windows.m`: the app in front keeps the keyboard, so its list
   comes and goes without a flicker), ⌘Tab itself (in beta; macOS's own off
   through `src/desktops.rs`), and going to a window on another desktop.
+- `src/switch_panel.rs` its other looks (in beta), a panel of its own: the
+  windows in rows, a picture of each (`nf_window_picture` in
+  `src/macos/icons.m`, from the window server) or its app's icon.
 
 ## The app
 

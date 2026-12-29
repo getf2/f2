@@ -375,8 +375,9 @@ static NSArray<NSDictionary *> *take_own(void) {
 // Each app's windows (Accessibility's: not panels or sheets), front to
 // back as they're stacked; then those minimized, or their app hidden, or
 // on another desktop. JSON: [{"pid", "id", "title", "app", "path",
-// "minimized", "hidden"}] (malloc'd). NULL without Accessibility. Not on
-// the main thread: it asks each app, and waits a little for them.
+// "minimized", "hidden", "elsewhere", "w", "h"}] (malloc'd). NULL without
+// Accessibility. Not on the main thread: it asks each app, and waits a
+// little for them.
 char *nf_windows(void) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) return NULL;
@@ -474,10 +475,16 @@ char *nf_windows(void) {
                                         usingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
                                           return [a[@"depth"] compare:b[@"depth"]];
                                         }];
+        // (How big each is, as the window server has it.)
+        NSMutableDictionary<NSNumber *, NSDictionary *> *sizes = [NSMutableDictionary dictionary];
+        for (NSDictionary *w in everywhere) sizes[w[(__bridge NSString *)kCGWindowNumber]] = w[(__bridge NSString *)kCGWindowBounds];
         NSMutableArray *out = [NSMutableArray array];
         for (NSDictionary *w in sorted) {
             NSMutableDictionary *m = [w mutableCopy];
             [m removeObjectForKey:@"depth"];
+            NSDictionary *size = sizes[w[@"id"]];
+            m[@"w"] = size[@"Width"] ?: @0;
+            m[@"h"] = size[@"Height"] ?: @0;
             [out addObject:m];
         }
         NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:NULL];

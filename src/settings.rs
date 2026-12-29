@@ -68,6 +68,48 @@ impl DragKeys {
     }
 }
 
+/// How Switch Window shows the windows while its keys are held: its list, as
+/// Quick Open has it; or in rows, a picture of each (as Windows' Alt+Tab) or
+/// its app's icon (as macOS's ⌘Tab). See `switch_panel`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum SwitchLook {
+    List,
+    Previews,
+    Icons,
+}
+
+impl SwitchLook {
+    pub const ALL: [SwitchLook; 3] = [SwitchLook::List, SwitchLook::Previews, SwitchLook::Icons];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SwitchLook::List => "List",
+            SwitchLook::Previews => "Previews",
+            SwitchLook::Icons => "Icons",
+        }
+    }
+}
+
+/// How big those pictures or icons are (smaller, if they wouldn't fit).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum SwitchSize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl SwitchSize {
+    pub const ALL: [SwitchSize; 3] = [SwitchSize::Small, SwitchSize::Medium, SwitchSize::Large];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SwitchSize::Small => "Small",
+            SwitchSize::Medium => "Medium",
+            SwitchSize::Large => "Large",
+        }
+    }
+}
+
 /// The screen Quick Open comes up on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum QuickScreen {
@@ -342,6 +384,10 @@ pub struct Settings {
     /// Switch Window on ⌘Tab too, not macOS's own (in beta: with `beta`
     /// too). See `switcher`.
     pub switch_window_cmd_tab: bool,
+    /// What Switch Window looks like while its keys are held (in beta: else
+    /// it's the list).
+    pub switch_window_look: SwitchLook,
+    pub switch_window_size: SwitchSize,
     /// F2's own keys changed from Finder's: by action ("finder::GoBack"),
     /// the keys it has instead (none, maybe). See `keymap`.
     pub window_keys: std::collections::BTreeMap<String, Vec<String>>,
@@ -746,6 +792,8 @@ impl Default for Settings {
             window_drag: DragKeys::ControlCommand,
             shortcuts: Default::default(),
             switch_window_cmd_tab: false,
+            switch_window_look: SwitchLook::List,
+            switch_window_size: SwitchSize::Medium,
             window_keys: Default::default(),
             quicklinks: quicklinks(),
             snippets: snippets(),

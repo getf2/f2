@@ -232,6 +232,21 @@ pub fn to_window(id: u32) {
     eprintln!("desktops: asked for {} for a window, and macOS hasn't gone there", to + 1);
 }
 
+/// What Mission Control calls the desktop a window's on: "Desktop 2", or
+/// "Full Screen" for an app in full screen. None if it's on another
+/// display's, or macOS won't say. Not on the main thread.
+pub fn name_of(id: u32) -> Option<String> {
+    called(&macos::desktops()?.kinds, macos::window_desktop(id)?)
+}
+
+/// (Of `kinds`, as `target` has them, the one at `at`.)
+fn called(kinds: &[i32], at: usize) -> Option<String> {
+    Some(match kinds.get(at)? {
+        0 => format!("Desktop {}", kinds[..=at].iter().filter(|kind| **kind == 0).count()),
+        _ => "Full Screen".into(),
+    })
+}
+
 /// Go to a desktop, on the display the pointer's on.
 pub fn go(go: Go, cx: &mut App) {
     if !macos::accessibility(false) {
@@ -281,7 +296,14 @@ pub fn go(go: Go, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Go, MOST, target};
+    use super::{Go, MOST, called, target};
+
+    #[test]
+    fn as_mission_control_calls_them() {
+        // (The second's an app in full screen.)
+        let kinds = [0, 4, 0];
+        assert_eq!([0, 1, 2, 3].map(|at| called(&kinds, at)), [Some("Desktop 1".into()), Some("Full Screen".into()), Some("Desktop 2".into()), None]);
+    }
 
     #[test]
     fn never_past_the_ends() {

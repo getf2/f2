@@ -80,6 +80,7 @@ mod snippets;
 mod store;
 mod status_item;
 mod sun;
+mod switch_panel;
 mod switcher;
 mod style;
 mod takeover;

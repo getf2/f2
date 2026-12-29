@@ -354,7 +354,7 @@ more detail.
 - **Light**: a look every 2 seconds (or 1, or 5), by one low-priority thread, and none while the screen's asleep. Apps are only looked at while the menu's open.
 -->
 
-<!-- Switching desktops at once is in builds but in beta: there only with Settings › Advanced › "Turn on beta features", till it's out. Then take this comment away (and Tab::beta's Desktops, and settings' beta gates in desktops.rs, switcher.rs and commands.rs's FocusWindow).
+<!-- Switching desktops at once is in builds but in beta: there only with Settings › Advanced › "Turn on beta features", till it's out. Then take this comment away (and Tab::beta's Desktops, and settings' beta gates in desktops.rs, switcher.rs, switch_panel.rs and commands.rs's FocusWindow).
 
 ## Desktops
 - **Switch desktops without the slide** (Settings › Desktops): the next, the one before, or straight to any of the first nine, at once. Reduce Motion stays as it is, so web pages and apps still move.
@@ -362,6 +362,7 @@ more detail.
 - Quick Open has them too ("desktop 2", "next desktop"). Apps in full screen count as the next or the one before, as in Mission Control.
 - With more than one display, they switch the one the pointer's on. Swiping on the trackpad still slides.
 - **Switch Window on ⌘Tab** (Settings › Windows): every window instead of every app, the last used first, those on other desktops too, and there at once. ⇧⌘Tab goes back. macOS's own ⌘Tab is off meanwhile: it's back when it's turned off, or F2 quits.
+- **Switch Window's look** (Settings › Windows), while its keys are held: the list; or Previews, a picture of every window in rows in the middle of the screen, as Windows' Alt+Tab has them (with Screen Recording allowed; else their apps' icons); or Icons, each window's app icon in a row, as macOS's ⌘Tab, with the title of the one picked. Small, medium or large, and smaller by themselves till they all fit. Those on another desktop say which. The arrow keys go between rows, or click one.
 - After [InstantSpaceSwitcher](https://github.com/jurplel/InstantSpaceSwitcher), by jurplel.
 -->
 

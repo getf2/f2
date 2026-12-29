@@ -27,17 +27,10 @@ static NSImage *rounded(CGFloat radius) {
 // it, rounded as the card is, the system's own popover material, as
 // Spotlight's and Raycast's: blurred, and tinted so text stays legible on
 // any background (GPUI's blur strips the tint: over white, gray).
-// `nf_panel_setup`'s, `height` points tall (0: as it is), drawn now if
-// `display`.
-static void setup(void *view, double radius, double height, BOOL display) {
+// `nf_panel_setup`'s, at `frame`, drawn now if `display`.
+static void setup(void *view, double radius, NSRect frame, BOOL display) {
     @autoreleasepool {
         NSWindow *window = [(__bridge NSView *)view window];
-        NSRect frame = window.frame;
-        if (height > 0) {
-            CGFloat top = NSMaxY(frame);
-            frame.size.height = height;
-            frame.origin.y = top - height;
-        }
         window.styleMask = NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskFullSizeContentView;
         [window setFrame:frame display:display];
         // GPUI's view, all of it (it was made the size asked for, short of
@@ -59,13 +52,31 @@ static void setup(void *view, double radius, double height, BOOL display) {
 }
 
 void nf_panel_setup(void *view, double radius) {
-    setup(view, radius, 0, YES);
+    setup(view, radius, [(__bridge NSView *)view window].frame, YES);
 }
 
 // The same for a panel made hidden (Quick Open's), `height` points tall,
 // not drawn yet: `nf_panel_present` draws it once, and shows it.
 void nf_panel_prepare(void *view, double radius, double height) {
-    setup(view, radius, height, NO);
+    NSRect frame = [(__bridge NSView *)view window].frame;
+    frame.origin.y = NSMaxY(frame) - height;
+    frame.size.height = height;
+    setup(view, radius, frame, NO);
+}
+
+// And one in the middle of its screen, `width` by `height` (Switch Window's
+// pictures).
+void nf_panel_prepare_centered(void *view, double radius, double width, double height) {
+    @autoreleasepool {
+        NSRect frame = [(__bridge NSView *)view window].frame;
+        // (By where it was made: hidden, it may have no screen yet.)
+        NSScreen *screen = NSScreen.mainScreen;
+        for (NSScreen *s in NSScreen.screens) {
+            if (NSPointInRect(NSMakePoint(NSMidX(frame), NSMidY(frame)), s.frame)) screen = s;
+        }
+        NSRect on = screen.visibleFrame;
+        setup(view, radius, NSMakeRect(round(NSMidX(on) - width / 2), round(NSMidY(on) - height / 2), width, height), NO);
+    }
 }
 
 // No title bar at all, as `nf_panel_setup`, but nothing behind GPUI's view

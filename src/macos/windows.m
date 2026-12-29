@@ -5,6 +5,7 @@
 
 #import <AppKit/AppKit.h>
 #include <dlfcn.h>
+#include <stdatomic.h>
 #import <ApplicationServices/ApplicationServices.h>
 
 // The front app's window to move, retained (NULL if none): its focused
@@ -234,15 +235,162 @@ int32_t nf_front_pid(void) {
 // every window switcher uses to match Accessibility's windows to it).
 extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *out);
 
+// What each app last said its windows are (by pid: {"id", "title",
+// "minimized"}), when it did, and those being asked now. (All with `said`
+// locked.)
+static NSCondition *said;
+static NSMutableDictionary<NSNumber *, NSArray<NSDictionary *> *> *saidWindows;
+static NSMutableDictionary<NSNumber *, NSNumber *> *saidAt;
+static NSMutableSet<NSNumber *> *asking;
+
+// Ask an app: nil if it doesn't answer (it's busy, or stuck).
+static NSArray<NSDictionary *> *ask_windows(pid_t pid) {
+    AXUIElementRef element = AXUIElementCreateApplication(pid);
+    AXUIElementSetMessagingTimeout(element, 0.25);
+    CFTypeRef windows = NULL;
+    AXError error = AXUIElementCopyAttributeValue(element, kAXWindowsAttribute, &windows);
+    CFRelease(element);
+    if (error == kAXErrorCannotComplete) return nil;
+    if (error != kAXErrorSuccess || !windows) return @[];
+    NSMutableArray *out = [NSMutableArray array];
+    for (id item in (__bridge NSArray *)windows) {
+        AXUIElementRef window = (__bridge AXUIElementRef)item;
+        CFTypeRef subrole = NULL, title = NULL, minimized = NULL;
+        AXUIElementCopyAttributeValue(window, kAXSubroleAttribute, &subrole);
+        bool standard = subrole && CFEqual(subrole, kAXStandardWindowSubrole);
+        if (subrole) CFRelease(subrole);
+        CGWindowID number = 0;
+        if (!standard || _AXUIElementGetWindow(window, &number) != kAXErrorSuccess || !number) continue;
+        AXUIElementCopyAttributeValue(window, kAXTitleAttribute, &title);
+        AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute, &minimized);
+        NSString *named = title && CFGetTypeID(title) == CFStringGetTypeID() ? (__bridge NSString *)title : @"";
+        [out addObject:@{
+            @"id" : @(number),
+            @"title" : [named copy],
+            // (As true or false: `&&`'s an int, boxed as 0 or 1.)
+            @"minimized" : (minimized && CFEqual(minimized, kCFBooleanTrue)) ? @YES : @NO,
+        }];
+        if (title) CFRelease(title);
+        if (minimized) CFRelease(minimized);
+    }
+    CFRelease(windows);
+    return out;
+}
+
+// Ask them all at once (one that's being asked still isn't again).
+static void ask_all(NSArray<NSNumber *> *pids) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      saidWindows = [NSMutableDictionary dictionary];
+      saidAt = [NSMutableDictionary dictionary];
+      asking = [NSMutableSet set];
+      said = [NSCondition new];
+    });
+    [said lock];
+    // (Those that quit.)
+    for (NSNumber *pid in saidWindows.allKeys) {
+        if (![pids containsObject:pid]) [saidWindows removeObjectForKey:pid], [saidAt removeObjectForKey:pid];
+    }
+    for (NSNumber *pid in pids) {
+        if ([asking containsObject:pid]) continue;
+        [asking addObject:pid];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+          @autoreleasepool {
+              NSArray *windows = ask_windows(pid.intValue);
+              [said lock];
+              [asking removeObject:pid];
+              if (windows) saidWindows[pid] = windows;
+              // (No answer: what it said before stands, if it ever did.)
+              if (windows || !saidWindows[pid]) saidAt[pid] = @(CFAbsoluteTimeGetCurrent());
+              [said broadcast];
+              [said unlock];
+          }
+        });
+    }
+    [said unlock];
+}
+
+// What they've said since `start`; from one that takes longer than a moment
+// (a game drawing, an app that's stuck), what it said the last time: those
+// are put in `late`. (Only one that never said is waited for longer.)
+static NSDictionary<NSNumber *, NSArray<NSDictionary *> *> *answers(NSArray<NSNumber *> *pids, CFAbsoluteTime start, NSMutableSet<NSNumber *> *late) {
+    [said lock];
+    while (true) {
+        [late removeAllObjects];
+        CFTimeInterval patience = 0.015;
+        for (NSNumber *pid in pids) {
+            if (saidAt[pid].doubleValue >= start) continue;
+            [late addObject:pid];
+            if (!saidAt[pid]) patience = 0.5;
+        }
+        if (!late.count || CFAbsoluteTimeGetCurrent() >= start + patience) break;
+        [said waitUntilDate:[NSDate dateWithTimeIntervalSinceReferenceDate:start + patience]];
+    }
+    NSDictionary *out = [saidWindows copy];
+    [said unlock];
+    return out;
+}
+
+// F2's own, from AppKit on the main thread: asked through Accessibility, F2
+// would answer itself on another (and turn its own accessibility on).
+static NSArray<NSDictionary *> *own_windows(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSWindow *w in NSApp.orderedWindows) {
+        if ([w isKindOfClass:NSPanel.class] || !(w.styleMask & NSWindowStyleMaskTitled) || !(w.isVisible || w.isMiniaturized)) continue;
+        [out addObject:@{
+            @"pid" : @(getpid()),
+            @"id" : @(w.windowNumber),
+            @"title" : w.title ?: @"",
+            @"app" : NSRunningApplication.currentApplication.localizedName ?: @"",
+            @"path" : NSBundle.mainBundle.bundlePath ?: @"",
+            @"minimized" : w.isMiniaturized ? @YES : @NO,
+            @"hidden" : NSApp.isHidden ? @YES : @NO,
+        }];
+    }
+    return out;
+}
+
+// Those looked up ahead, for the next `nf_windows`: else it'd wait for the
+// main thread, busy opening the panel its list is for. On the main thread.
+static _Atomic(CFTypeRef) ownAhead;
+
+void nf_windows_ahead(void) {
+    @autoreleasepool {
+        CFTypeRef before = atomic_exchange(&ownAhead, CFBridgingRetain(own_windows()));
+        if (before) CFRelease(before);
+    }
+}
+
+static NSArray<NSDictionary *> *take_own(void) {
+    NSArray *ahead = CFBridgingRelease(atomic_exchange(&ownAhead, NULL));
+    // (Only in the app: a tool or a test has no NSApp, nor a main thread
+    // that'd ever run this.)
+    if (ahead || !NSApp) return ahead;
+    if (NSThread.isMainThread) return own_windows();
+    __block NSArray *out;
+    dispatch_sync(dispatch_get_main_queue(), ^{ out = own_windows(); });
+    return out;
+}
+
 // Each app's windows (Accessibility's: not panels or sheets), front to
 // back as they're stacked; then those minimized, or their app hidden, or
 // on another desktop. JSON: [{"pid", "id", "title", "app", "path",
 // "minimized", "hidden"}] (malloc'd). NULL without Accessibility. Not on
-// the main thread: it asks each app, and waits a little for each.
+// the main thread: it asks each app, and waits a little for them.
 char *nf_windows(void) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) return NULL;
-        // (How far back each on-screen window is.)
+        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        NSMutableArray<NSRunningApplication *> *apps = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
+        for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+            if (app.activationPolicy != NSApplicationActivationPolicyRegular || app.terminated || app.processIdentifier == getpid()) continue;
+            [apps addObject:app];
+            [pids addObject:@(app.processIdentifier)];
+        }
+        ask_all(pids);
+        // (Meanwhile: how far back each on-screen window is, and all the
+        // window server has.)
         NSMutableDictionary<NSNumber *, NSNumber *> *depth = [NSMutableDictionary dictionary];
         CFArrayRef stacked = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
         if (stacked) {
@@ -254,67 +402,40 @@ char *nf_windows(void) {
             CFRelease(stacked);
         }
         NSMutableArray<NSDictionary *> *found = [NSMutableArray array];
-        // F2's own, from AppKit on the main thread: asked through
-        // Accessibility, F2 would answer itself here, off the main thread
-        // (and turn its own accessibility on).
-        pid_t me = getpid();
-        void (^own)(void) = ^{
-          for (NSWindow *w in NSApp.orderedWindows) {
-              if ([w isKindOfClass:NSPanel.class] || !(w.styleMask & NSWindowStyleMaskTitled) || !(w.isVisible || w.isMiniaturized)) continue;
-              [found addObject:@{
-                  @"pid" : @(me),
-                  @"id" : @(w.windowNumber),
-                  @"title" : w.title ?: @"",
-                  @"app" : NSRunningApplication.currentApplication.localizedName ?: @"",
-                  @"path" : NSBundle.mainBundle.bundlePath ?: @"",
-                  @"minimized" : w.isMiniaturized ? @YES : @NO,
-                  @"hidden" : NSApp.isHidden ? @YES : @NO,
-                  @"depth" : depth[@(w.windowNumber)] ?: @(NSIntegerMax),
-              }];
-          }
-        };
-        // (Only in the app: a tool or a test has no NSApp, nor a main
-        // thread that'd ever run this.)
-        if (NSApp && NSThread.isMainThread) {
-            own();
-        } else if (NSApp) {
-            dispatch_sync(dispatch_get_main_queue(), own);
+        NSArray<NSDictionary *> *own = take_own();
+        for (NSDictionary *w in own) {
+            NSMutableDictionary *m = [w mutableCopy];
+            m[@"depth"] = depth[w[@"id"]] ?: @(NSIntegerMax);
+            [found addObject:m];
         }
-        for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
-            if (app.activationPolicy != NSApplicationActivationPolicyRegular || app.terminated || app.processIdentifier == me) continue;
-            AXUIElementRef element = AXUIElementCreateApplication(app.processIdentifier);
-            AXUIElementSetMessagingTimeout(element, 0.25);
-            CFTypeRef windows = NULL;
-            if (AXUIElementCopyAttributeValue(element, kAXWindowsAttribute, &windows) == kAXErrorSuccess && windows) {
-                for (id item in (__bridge NSArray *)windows) {
-                    AXUIElementRef window = (__bridge AXUIElementRef)item;
-                    CFTypeRef subrole = NULL, title = NULL, minimized = NULL;
-                    AXUIElementCopyAttributeValue(window, kAXSubroleAttribute, &subrole);
-                    bool standard = subrole && CFEqual(subrole, kAXStandardWindowSubrole);
-                    if (subrole) CFRelease(subrole);
-                    CGWindowID number = 0;
-                    if (!standard || _AXUIElementGetWindow(window, &number) != kAXErrorSuccess || !number) continue;
-                    AXUIElementCopyAttributeValue(window, kAXTitleAttribute, &title);
-                    AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute, &minimized);
-                    NSString *named = title && CFGetTypeID(title) == CFStringGetTypeID() ? (__bridge NSString *)title : @"";
-                    NSNumber *at = depth[@(number)];
-                    [found addObject:@{
-                        @"pid" : @(app.processIdentifier),
-                        @"id" : @(number),
-                        @"title" : [named copy],
-                        @"app" : app.localizedName ?: @"",
-                        @"path" : app.bundleURL.path ?: @"",
-                        // (As true or false: `&&`'s an int, boxed as 0 or 1.)
-                        @"minimized" : (minimized && CFEqual(minimized, kCFBooleanTrue)) ? @YES : @NO,
-                        @"hidden" : app.hidden ? @YES : @NO,
-                        @"depth" : at ?: @(NSIntegerMax),
-                    }];
-                    if (title) CFRelease(title);
-                    if (minimized) CFRelease(minimized);
-                }
-                CFRelease(windows);
+        NSArray *everywhere = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        NSMutableSet<NSNumber *> *late = [NSMutableSet set];
+        NSDictionary<NSNumber *, NSArray<NSDictionary *> *> *windows = answers(pids, start, late);
+        NSSet<NSNumber *> *there = late.count ? [NSSet setWithArray:[everywhere valueForKey:(__bridge NSString *)kCGWindowNumber] ?: @[]] : nil;
+        // (Apps that don't say they've any, games mostly, or not in time.)
+        NSMutableSet<NSNumber *> *silent = [NSMutableSet set];
+        for (NSRunningApplication *app in apps) {
+            NSNumber *pid = @(app.processIdentifier);
+            bool before = [late containsObject:pid];
+            if (!windows[pid].count || before) [silent addObject:pid];
+            for (NSDictionary *w in windows[pid]) {
+                NSNumber *number = w[@"id"], *at = depth[number];
+                // (What it said before: closed since, or on another desktop
+                // from this one.)
+                if (before && ![there containsObject:number]) continue;
+                bool minimized = [w[@"minimized"] boolValue] && !(before && at);
+                [found addObject:@{
+                    @"pid" : pid,
+                    @"id" : number,
+                    @"title" : w[@"title"],
+                    @"app" : app.localizedName ?: @"",
+                    @"path" : app.bundleURL.path ?: @"",
+                    @"minimized" : minimized ? @YES : @NO,
+                    @"hidden" : app.hidden ? @YES : @NO,
+                    @"elsewhere" : before && !at && !minimized && !app.hidden ? @YES : @NO,
+                    @"depth" : at ?: @(NSIntegerMax),
+                }];
             }
-            CFRelease(element);
         }
         // Windows on other desktops: Accessibility only says what's on this
         // one; the window server knows them all (their titles with Screen
@@ -322,34 +443,31 @@ char *nf_windows(void) {
         // app's 1×1 helpers, its bars, its blank squares).
         NSMutableSet<NSNumber *> *listed = [NSMutableSet set];
         for (NSDictionary *w in found) [listed addObject:w[@"id"]];
-        CFArrayRef everywhere = CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
-        if (everywhere) {
-            for (NSDictionary *w in (__bridge NSArray *)everywhere) {
-                NSNumber *number = w[(__bridge NSString *)kCGWindowNumber];
-                pid_t pid = [w[(__bridge NSString *)kCGWindowOwnerPID] intValue];
-                NSString *title = w[(__bridge NSString *)kCGWindowName];
-                CGRect bounds = CGRectZero;
-                CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds], &bounds);
-                if ([w[(__bridge NSString *)kCGWindowLayer] intValue] != 0 || pid == me || [listed containsObject:number] || depth[number] || !title.length
-                    || bounds.size.width < 200 || bounds.size.height < 120) {
-                    continue;
-                }
-                NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-                if (!app || app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
-                [listed addObject:number];
-                [found addObject:@{
-                    @"pid" : @(pid),
-                    @"id" : number,
-                    @"title" : title,
-                    @"app" : app.localizedName ?: @"",
-                    @"path" : app.bundleURL.path ?: @"",
-                    @"minimized" : @NO,
-                    @"hidden" : app.hidden ? @YES : @NO,
-                    @"elsewhere" : @YES,
-                    @"depth" : @(NSIntegerMax),
-                }];
+        // The same for those here of an app that doesn't say it has any.
+        for (NSDictionary *w in everywhere) {
+            NSNumber *number = w[(__bridge NSString *)kCGWindowNumber];
+            pid_t pid = [w[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+            NSString *title = w[(__bridge NSString *)kCGWindowName];
+            CGRect bounds = CGRectZero;
+            CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds], &bounds);
+            if ([w[(__bridge NSString *)kCGWindowLayer] intValue] != 0 || pid == getpid() || [listed containsObject:number] || (depth[number] && ![silent containsObject:@(pid)]) || !title.length
+                || bounds.size.width < 200 || bounds.size.height < 120) {
+                continue;
             }
-            CFRelease(everywhere);
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (!app || app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+            [listed addObject:number];
+            [found addObject:@{
+                @"pid" : @(pid),
+                @"id" : number,
+                @"title" : title,
+                @"app" : app.localizedName ?: @"",
+                @"path" : app.bundleURL.path ?: @"",
+                @"minimized" : @NO,
+                @"hidden" : app.hidden ? @YES : @NO,
+                @"elsewhere" : depth[number] ? @NO : @YES,
+                @"depth" : depth[number] ?: @(NSIntegerMax),
+            }];
         }
         // (Stable: those not on screen keep their apps' order.)
         NSArray *sorted = [found sortedArrayWithOptions:NSSortStable

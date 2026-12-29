@@ -7,7 +7,8 @@
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -122,7 +123,14 @@ pub fn init(cx: &mut App) {
             if cx.update(|cx| crate::quick_panel::is_up(cx)) {
                 continue;
             }
-            cx.background_executor().spawn(async { macos::front_window().map(used) }).await;
+            // (And each app asked for its windows, so what a slow one last
+            // said, listed when it's late, is lately too.)
+            cx.background_executor()
+                .spawn(async {
+                    macos::front_window().map(used);
+                    macos::app_windows();
+                })
+                .await;
         }
     })
     .detach();
@@ -163,6 +171,26 @@ extern "C" fn changed() {
     }
 }
 
+/// The windows, being listed since the shortcut was pressed (and when that
+/// was), while its panel's still being made.
+static LISTING: Mutex<Option<(Instant, JoinHandle<Option<Vec<AppWindow>>>)>> = Mutex::new(None);
+
+/// Start listing them. On the main thread.
+pub fn list_ahead() {
+    *LISTING.lock().unwrap() = Some((Instant::now(), macos::app_windows_ahead()));
+}
+
+/// Those (or listed now, if they weren't, or a while ago), by when they were
+/// last used. None without Accessibility. Not on the main thread.
+pub fn windows() -> Option<Vec<AppWindow>> {
+    let ahead = LISTING.lock().unwrap().take().filter(|(since, _)| since.elapsed() < Duration::from_millis(500));
+    let windows = match ahead.map(|(_, listing)| listing.join()) {
+        Some(Ok(windows)) => windows,
+        _ => macos::app_windows(),
+    }?;
+    Some(order(windows, &USED.lock().unwrap()))
+}
+
 /// The window `id` is the one in front now.
 fn used(id: u32) {
     let mut used = USED.lock().unwrap();
@@ -172,12 +200,8 @@ fn used(id: u32) {
 }
 
 /// `windows` (as `macos::app_windows` has them) by when they were last
+/// used. Those on this desktop are as they're stacked: that's how they were
 /// used.
-pub fn by_use(windows: Vec<AppWindow>) -> Vec<AppWindow> {
-    order(windows, &USED.lock().unwrap())
-}
-
-/// Those on this desktop are as they're stacked: that's how they were used.
 /// Those on others go between, each before the first here that was used less
 /// lately than it (one behind another was used before it, whatever `used`
 /// says: a click from one of an app's windows to its next isn't told).

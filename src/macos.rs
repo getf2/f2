@@ -74,6 +74,7 @@ unsafe extern "C" {
     fn nf_keys_held(flags: u64) -> bool;
     fn nf_switch_keys(held: u64, pressed: Option<extern "C" fn(key: i32, shift: bool)>);
     fn nf_front_window() -> u32;
+    fn nf_windows_ahead();
     fn nf_watch_fronts(changed: extern "C" fn());
     fn nf_window_desktop(number: u32) -> i32;
     fn nf_automation(bundle: *const c_char, ask: bool) -> i32;
@@ -2577,6 +2578,13 @@ pub fn app_windows() -> Option<Vec<AppWindow>> {
         eprintln!("windows: couldn't read the list: {e}");
         Vec::new()
     }))
+}
+
+/// As `app_windows`, on a thread of its own, from the main one: what it needs
+/// of this one is taken now, so it needn't wait for it.
+pub fn app_windows_ahead() -> std::thread::JoinHandle<Option<Vec<AppWindow>>> {
+    unsafe { nf_windows_ahead() };
+    std::thread::spawn(app_windows)
 }
 
 /// The window you're in, by its number.

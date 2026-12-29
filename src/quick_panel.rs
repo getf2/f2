@@ -478,7 +478,7 @@ pub fn is_up(cx: &App) -> bool {
 
 /// How long Switch Window's keys are held before its list is shown: a quick
 /// press only switches.
-const HELD: Duration = Duration::from_millis(120);
+const HELD: Duration = Duration::from_millis(60);
 
 /// Switch Window, by its shortcut: the window used before the one you're in
 /// (`back`: the one longest ago). Pressed again, on from there. Its keys let
@@ -506,7 +506,10 @@ pub fn switch_window(back: bool, keys: Option<crate::switcher::Keys>, cx: &mut A
     match there {
         Some(true) => return,
         Some(false) => {}
-        None => open(None, Mode::Windows, cx),
+        None => {
+            crate::switcher::list_ahead();
+            open(None, Mode::Windows, cx)
+        }
     }
     let Some((handle, panel)) = up(cx) else { return };
     let made = panel.update(cx, |this, _| {
@@ -520,7 +523,10 @@ pub fn switch_window(back: bool, keys: Option<crate::switcher::Keys>, cx: &mut A
     let since = Instant::now();
     cx.spawn(async move |cx| {
         loop {
-            cx.background_executor().timer(Duration::from_millis(8)).await;
+            // (Just as it's to be shown, once.)
+            let left = HELD.saturating_sub(since.elapsed());
+            let wait = Duration::from_millis(8);
+            cx.background_executor().timer(if left.is_zero() { wait } else { left.min(wait) }).await;
             // (In this order: pressed, then let go.)
             let held = keys.held();
             let pressed = presses.take();
@@ -2843,7 +2849,7 @@ fn results(text: &str, mode: Mode, search: &crate::search::Search, extra: Extra)
 /// whose title or app matches what's typed, best first. Each with its app's
 /// icon, and whether it's minimized or hidden.
 fn window_results(q: &str) -> (Vec<Item>, Vec<(usize, SharedString)>) {
-    let Some(windows) = macos::app_windows() else {
+    let Some(windows) = crate::switcher::windows() else {
         let allow = row(
             "Allow Accessibility".into(),
             "Quick Open needs it to see other apps' windows".into(),
@@ -2853,7 +2859,6 @@ fn window_results(q: &str) -> (Vec<Item>, Vec<(usize, SharedString)>) {
         );
         return (vec![allow], Vec::new());
     };
-    let windows = crate::switcher::by_use(windows);
     let q = q.to_lowercase();
     let mut found: Vec<(f32, macos::AppWindow)> = windows
         .into_iter()

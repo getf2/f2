@@ -87,6 +87,10 @@ pub fn run(what: &str, cx: &mut App) {
         return crate::desktops::go(go, cx);
     }
     let settings = Settings::get(cx);
+    if what == "windows" {
+        let keys = settings.shortcuts.get(what).and_then(|s| crate::switcher::Keys::of(s));
+        return crate::quick_panel::switch_window(false, keys, cx);
+    }
     if let Some(path) = what.strip_prefix("open:") {
         open(Path::new(path), cx);
     } else if let Some(name) = what.strip_prefix("quicklink:") {

@@ -20,8 +20,9 @@ use crate::settings::Settings;
 pub const MOST: usize = 9;
 
 /// macOS's shortcuts to them, by its ids: the one before, the one after,
-/// and the first to the sixteenth.
-const MACOS: [i32; 18] = [79, 81, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133];
+/// and the first to the sixteenth. First, ⌘Tab and ⇧⌘Tab, held the same way
+/// (see `switcher`).
+const MACOS: [i32; 20] = [1, 2, 79, 81, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Go {
@@ -146,6 +147,9 @@ fn apply(cx: &mut App) {
     if on(settings) {
         keys.extend(settings.shortcuts.iter().filter(|(what, _)| Go::by_key(what).is_some()).filter_map(|(_, s)| crate::hotkeys::parse(s)));
     }
+    if crate::switcher::on_cmd_tab(settings) {
+        keys.extend([crate::switcher::CMD_TAB, crate::switcher::BACK].into_iter().filter_map(crate::hotkeys::parse));
+    }
     *KEYS.lock().unwrap() = keys;
     hold(false);
 }
@@ -170,7 +174,8 @@ fn hold(every: bool) {
             }
             Some(_) => {}
             None => {
-                if let Some(key) = macos::macos_key(id).filter(|key| every || keys.contains(key)) {
+                // (⌘Tab isn't a desktop's.)
+                if let Some(key) = macos::macos_key(id).filter(|key| every && id > 2 || keys.contains(key)) {
                     macos::macos_key_set(id, false);
                     held.insert(id, key);
                 }
@@ -184,6 +189,47 @@ pub fn recording(what: Option<&str>) {
     if available() {
         hold(what.is_some_and(|what| Go::by_key(what).is_some()));
     }
+}
+
+/// Where we are, or are on our way to.
+fn from(went: &Option<Went>, now: &macos::Desktops) -> usize {
+    went.as_ref().filter(|w| w.display == now.display && w.at.elapsed() < SETTLES && w.to < now.kinds.len()).map_or(now.at, |w| w.to)
+}
+
+/// Off to `to`: when it was asked for, or None if it couldn't be.
+fn swipe(went: &mut Option<Went>, display: u64, from: usize, to: usize) -> Option<Instant> {
+    let asked = Instant::now();
+    if !macos::desktop_swipe(to > from, to.abs_diff(from)) {
+        eprintln!("desktops: the swipe couldn't be made");
+        return None;
+    }
+    *went = Some(Went { display, to, at: asked });
+    Some(asked)
+}
+
+/// To the desktop a window's on (by its number), and wait till we're there:
+/// it's then brought forward with nothing left to slide. If we don't get
+/// there, or it's on another display's, macOS slides to it as it always has.
+/// Not on the main thread.
+pub fn to_window(id: u32) {
+    let (Some(now), Some(to)) = (macos::desktops(), macos::window_desktop(id)) else { return };
+    let mut went = WENT.lock().unwrap();
+    let from = from(&went, &now);
+    if to == from && to == now.at || to >= now.kinds.len() {
+        return;
+    }
+    if to != from && swipe(&mut went, now.display, from, to).is_none() {
+        return;
+    }
+    drop(went);
+    let asked = Instant::now();
+    while asked.elapsed() < SETTLES {
+        if macos::desktops().is_some_and(|d| d.at == to) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    eprintln!("desktops: asked for {} for a window, and macOS hasn't gone there", to + 1);
 }
 
 /// Go to a desktop, on the display the pointer's on.
@@ -203,14 +249,9 @@ pub fn go(go: Go, cx: &mut App) {
         return;
     };
     let mut went = WENT.lock().unwrap();
-    let from = went.as_ref().filter(|w| w.display == now.display && w.at.elapsed() < SETTLES && w.to < now.kinds.len()).map_or(now.at, |w| w.to);
+    let from = from(&went, &now);
     let Some(to) = target(go, &now.kinds, from).filter(|to| *to != from) else { return };
-    let asked = Instant::now();
-    if !macos::desktop_swipe(to > from, to.abs_diff(from)) {
-        eprintln!("desktops: the swipe couldn't be made");
-        return;
-    }
-    *went = Some(Went { display: now.display, to, at: asked });
+    let Some(asked) = swipe(&mut went, now.display, from, to) else { return };
     drop(went);
     // Did it? (Not if another's been asked for since: that one looks.)
     cx.spawn(async move |cx| {

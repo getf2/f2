@@ -137,14 +137,22 @@ void nf_panel_fit(void *view, double height) {
 
 // A panel made hidden (Quick Open's): GPUI's view drawn now (it draws in
 // displayLayer:, its frame then part of this transaction), sent to the
-// screen, and only then the window put in front, key: it comes up whole.
-void nf_panel_present(void *view) {
+// screen, and only then the window put in front: it comes up whole. `key`:
+// it takes the keyboard.
+void nf_panel_present(void *view, bool key) {
     @autoreleasepool {
         NSView *v = (__bridge NSView *)view;
         [v.layer setNeedsDisplay];
         [v.layer displayIfNeeded];
         [CATransaction flush];
-        [v.window makeKeyAndOrderFront:nil];
+        if (key) {
+            [v.window makeKeyAndOrderFront:nil];
+        } else {
+            v.window.hidesOnDeactivate = NO;
+            // (And gone at once: it fades, else.)
+            v.window.animationBehavior = NSWindowAnimationBehaviorNone;
+            [v.window orderFrontRegardless];
+        }
         [v.window invalidateShadow];
     }
 }

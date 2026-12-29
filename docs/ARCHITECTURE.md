@@ -147,6 +147,12 @@ Behind Settings › Advanced › "Turn on beta features" till they're done.
   told of (adapted from
   [InstantSpaceSwitcher](https://github.com/jurplel/InstantSpaceSwitcher),
   MIT); `src/settings_window/desktops.rs` its settings.
+- `src/switcher.rs` Switch Window as ⌘Tab is used (Quick Open's list, see
+  `switch_window` in `src/quick_panel.rs`): windows by when they were last
+  used, the keys pressed while its shortcut's held (`nf_switch_keys` in
+  `src/macos/windows.m`: the app in front keeps the keyboard, so its list
+  comes and goes without a flicker), ⌘Tab itself (in beta; macOS's own off
+  through `src/desktops.rs`), and going to a window on another desktop.
 
 ## The app
 

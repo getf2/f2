@@ -1123,6 +1123,34 @@ impl SettingsWindow {
                 crate::settings::DragKeys::Off => "Hold keys and drag anywhere in a window to move it, or near an edge or a corner to size it.".to_string(),
                 keys => format!("Hold {} and drag anywhere in a window to move it, or near an edge or a corner to size it.", keys.label()),
             }))
+            .when(settings.beta, |d| {
+                let on = settings.switch_window_cmd_tab;
+                d.child(heading("Switch windows with ⌘Tab:").flex().items_center().gap_2().child(beta_tag(&palette)))
+                    .child(
+                        div()
+                            .id("switch-window-cmd-tab")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .py(px(3.))
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(palette.glass_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(on, |d| d.bg(palette.accent).child(symbol("checkmark", 8., SEMIBOLD, palette.selected_text, window))),
+                            )
+                            .child("Use F2's Switch Window for ⌘Tab")
+                            .on_click(|_, _, cx| Settings::update(cx, |s| s.switch_window_cmd_tab = !s.switch_window_cmd_tab)),
+                    )
+                    .child(div().pl(px(24.)).text_size(px(11.)).text_color(palette.secondary).child(
+                        "Every window instead of every app, the last used first, and straight to those on other desktops, without the slide. ⇧⌘Tab goes back. macOS's own ⌘Tab is off while F2 is open; it's back when you turn this off, or quit F2.",
+                    ))
+            })
             .child(heading("Shortcuts, from any app:"))
             .child(
                 div()
@@ -2018,7 +2046,7 @@ impl Render for SettingsWindow {
                         .pl(px(24.))
                         .text_size(px(11.))
                         .text_color(palette.secondary)
-                        .child("What isn't finished yet, to try: Typing (Icelandic, Korean and English on ABC, without switching), a terminal that comes down from the notch, how your Mac's doing in the menu bar, and switching desktops without the slide. Each has its own place in Settings, marked Beta. They may change, or go."),
+                        .child("What isn't finished yet, to try: Typing (Icelandic, Korean and English on ABC, without switching), a terminal that comes down from the notch, how your Mac's doing in the menu bar, switching desktops without the slide, and switching windows with ⌘Tab (under Windows). Each has its place in Settings, marked Beta. They may change, or go."),
                 )
                 .into_any_element(),
         };

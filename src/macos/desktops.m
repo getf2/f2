@@ -20,6 +20,7 @@ typedef struct {
     int (*connection)(void);
     CFArrayRef (*displays)(int);
     uint64_t (*current)(int, CFStringRef);
+    CFArrayRef (*of_windows)(int, int, CFArrayRef);
     bool (*key_on)(int);
     int (*key_set)(int, bool);
     int (*key_get)(int, uint16_t *, uint16_t *, uint32_t *);
@@ -34,6 +35,7 @@ static const SkyLight *skylight(void) {
       s.connection = dlsym(lib, "SLSMainConnectionID");
       s.displays = dlsym(lib, "SLSCopyManagedDisplaySpaces");
       s.current = dlsym(lib, "SLSManagedDisplayGetCurrentSpace");
+      s.of_windows = dlsym(lib, "SLSCopySpacesForWindows");
       s.key_on = dlsym(lib, "SLSIsSymbolicHotKeyEnabled");
       s.key_set = dlsym(lib, "SLSSetSymbolicHotKeyEnabled");
       s.key_get = dlsym(lib, "SLSGetSymbolicHotKeyValue");
@@ -57,28 +59,35 @@ static NSString *pointer_display(void) {
     return name;
 }
 
+// The display the pointer's on, as the window server has it: its name
+// ("Display Identifier") and its desktops ("Spaces"). nil if it won't say.
+static NSDictionary *display_here(void) {
+    const SkyLight *s = skylight();
+    if (!s->connection || !s->displays || !s->current) return nil;
+    NSArray *displays = CFBridgingRelease(s->displays(s->connection()));
+    if (![displays isKindOfClass:NSArray.class] || !displays.count) return nil;
+    NSDictionary *mine = displays.firstObject;
+    // (One for them all when displays don't have their own Spaces.)
+    if (displays.count > 1) {
+        NSString *pointer = pointer_display();
+        for (NSDictionary *d in displays) {
+            if (pointer && [d[@"Display Identifier"] isKindOfClass:NSString.class] && [d[@"Display Identifier"] caseInsensitiveCompare:pointer] == NSOrderedSame) mine = d;
+        }
+    }
+    return [mine[@"Display Identifier"] isKindOfClass:NSString.class] && [mine[@"Spaces"] isKindOfClass:NSArray.class] ? mine : nil;
+}
+
 // The desktops of the display the pointer's on, first to last as Mission
 // Control has them: each one's kind in `kinds` (0: a desktop, 4: an app in
 // full screen), which is on now in `at`, and which display in `display` (a
 // number that's its own). How many; 0 if macOS won't say.
 int32_t nf_desktops(int32_t *kinds, int32_t max, int32_t *at, uint64_t *display) {
     @autoreleasepool {
-        const SkyLight *s = skylight();
-        if (!s->connection || !s->displays || !s->current) return 0;
-        NSArray *displays = CFBridgingRelease(s->displays(s->connection()));
-        if (![displays isKindOfClass:NSArray.class] || !displays.count) return 0;
-        NSDictionary *mine = displays.firstObject;
-        // (One for them all when displays don't have their own Spaces.)
-        if (displays.count > 1) {
-            NSString *pointer = pointer_display();
-            for (NSDictionary *d in displays) {
-                if (pointer && [d[@"Display Identifier"] isKindOfClass:NSString.class] && [d[@"Display Identifier"] caseInsensitiveCompare:pointer] == NSOrderedSame) mine = d;
-            }
-        }
+        NSDictionary *mine = display_here();
+        if (!mine) return 0;
         NSString *name = mine[@"Display Identifier"];
         NSArray *spaces = mine[@"Spaces"];
-        if (![name isKindOfClass:NSString.class] || ![spaces isKindOfClass:NSArray.class]) return 0;
-        uint64_t current = s->current(s->connection(), (__bridge CFStringRef)name);
+        uint64_t current = skylight()->current(skylight()->connection(), (__bridge CFStringRef)name);
         int32_t n = 0;
         *at = -1;
         for (NSDictionary *space in spaces) {
@@ -91,6 +100,27 @@ int32_t nf_desktops(int32_t *kinds, int32_t max, int32_t *at, uint64_t *display)
     }
 }
 
+// Which of them (as `nf_desktops` counts) the window `number` is on: the one
+// that's on now, if it's on several. -1 if none: it's on another display's.
+int32_t nf_window_desktop(uint32_t number) {
+    @autoreleasepool {
+        const SkyLight *s = skylight();
+        NSDictionary *mine = display_here();
+        if (!mine || !s->of_windows) return -1;
+        // (7: whichever, on now or not.)
+        NSArray *on = CFBridgingRelease(s->of_windows(s->connection(), 7, (__bridge CFArrayRef) @[@(number)]));
+        if (![on isKindOfClass:NSArray.class]) return -1;
+        NSNumber *current = @(s->current(s->connection(), (__bridge CFStringRef)mine[@"Display Identifier"]));
+        int32_t n = 0, found = -1;
+        for (NSDictionary *space in mine[@"Spaces"]) {
+            NSNumber *id = space[@"id64"];
+            if (id && [on containsObject:id] && (found < 0 || [id isEqual:current])) found = n;
+            n++;
+        }
+        return found;
+    }
+}
+
 // Whether System Settings has macOS's own shortcut `id` on. (Never touched
 // there: ⌃← and ⌃→ are on, ⌃1, ⌃2… aren't.)
 static bool key_meant(int32_t id) {
@@ -100,8 +130,8 @@ static bool key_meant(int32_t id) {
     return [key isKindOfClass:NSDictionary.class] ? [key[@"enabled"] boolValue] : id < 118;
 }
 
-// macOS's own shortcut `id` (79, 81: the desktop before, after; 118…: its
-// first, second…): whether it's on (or should be: an F2 that crashed left
+// macOS's own shortcut `id` (1, 2: ⌘Tab, ⇧⌘Tab; 79, 81: the desktop
+// before, after; 118…: its first, second…): whether it's on (or should be: an F2 that crashed left
 // it off), its key's code and its modifiers (as CGEventFlags has them).
 bool nf_macos_key(int32_t id, uint32_t *code, uint32_t *flags) {
     const SkyLight *s = skylight();

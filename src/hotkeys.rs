@@ -20,6 +20,9 @@ pub const EMOJI: u32 = 3;
 pub const SELECTION: u32 = 4;
 /// The notch's terminal's.
 pub const TERMINAL: u32 = 5;
+/// Switch Window's ⌘Tab, and ⇧⌘Tab.
+pub const SWITCH: u32 = 6;
+pub const SWITCH_BACK: u32 = 7;
 
 static PRESSED: OnceLock<UnboundedSender<u32>> = OnceLock::new();
 /// What each id is set to (kept while suspended, to set again).
@@ -45,6 +48,7 @@ pub fn init(cx: &mut App) {
                 EMOJI => crate::quick_panel::show_mode(crate::quick_panel::Mode::Emoji, cx),
                 SELECTION => crate::quick_panel::show_selected(cx),
                 TERMINAL => crate::terminal::toggle(cx),
+                SWITCH | SWITCH_BACK => crate::quick_panel::switch_window(id == SWITCH_BACK, crate::switcher::Keys::of(crate::switcher::CMD_TAB), cx),
                 id => {
                     if !crate::keyboard::pressed(id, cx) && !crate::windows::pressed(id, cx) {
                         crate::shots::pressed(id, cx)
@@ -110,6 +114,11 @@ pub fn parse(shortcut: &str) -> Option<(u32, u32)> {
         }
     }
     Some((key_code(key?)?, modifiers))
+}
+
+/// Those modifiers as CGEventFlags.
+pub fn flags(modifiers: u32) -> u64 {
+    [(SHIFT, 0x20000), (CTRL, 0x40000), (ALT, 0x80000), (CMD, 0x100000)].into_iter().filter(|(m, _)| modifiers & m != 0).map(|(_, flag)| flag).sum()
 }
 
 /// How macOS writes it: "⌃⌥⇧⌘4".

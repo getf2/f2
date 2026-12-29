@@ -25,6 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder as _;
@@ -456,10 +457,7 @@ pub fn show_mode(mode: Mode, cx: &mut App) {
     {
         let switched = handle.update(cx, |_, window, cx| {
             panel.update(cx, |this, cx| {
-                if this.mode == mode && mode == Mode::Windows {
-                    // (Switch Window's shortcut pressed again: the next one.)
-                    this.next_window(cx);
-                } else if this.mode == mode {
+                if this.mode == mode {
                     this.close(window, cx);
                 } else {
                     this.set_mode(mode, window, cx);
@@ -471,14 +469,71 @@ pub fn show_mode(mode: Mode, cx: &mut App) {
         }
     }
     open(None, mode, cx);
-    // Switch Window's shortcut, its keys still held: let go, and it
-    // switches, as ⌘Tab does.
-    if mode == Mode::Windows
-        && macos::modifiers_held()
-        && let Some(panel) = cx.try_global::<Up>().and_then(|up| up.0.clone()).and_then(|(_, panel)| panel.upgrade())
-    {
-        panel.update(cx, |this, _| this.switching = Switching::Held);
+}
+
+/// Whether the panel's up.
+pub fn is_up(cx: &App) -> bool {
+    cx.try_global::<Up>().is_some_and(|up| up.0.is_some())
+}
+
+/// How long Switch Window's keys are held before its list is shown: a quick
+/// press only switches.
+const HELD: Duration = Duration::from_millis(120);
+
+/// Switch Window, by its shortcut: the window used before the one you're in
+/// (`back`: the one longest ago). Pressed again, on from there. Its keys let
+/// go, it switches, as ⌘Tab does (`keys` None: there are none to hold, and
+/// its list stays, till Return).
+pub fn switch_window(back: bool, keys: Option<crate::switcher::Keys>, cx: &mut App) {
+    let by = if back { -1 } else { 1 };
+    let up = |cx: &App| cx.try_global::<Up>().and_then(|up| up.0.clone());
+    let there = up(cx).and_then(|(handle, panel)| {
+        handle
+            .update(cx, |_, window, cx| {
+                panel.update(cx, |this, cx| {
+                    let listed = this.mode == Mode::Windows;
+                    if listed {
+                        this.next_window(by, cx);
+                    } else {
+                        this.set_mode(Mode::Windows, window, cx);
+                    }
+                    listed
+                })
+            })
+            .ok()?
+            .ok()
+    });
+    match there {
+        Some(true) => return,
+        Some(false) => {}
+        None => open(None, Mode::Windows, cx),
     }
+    let Some((handle, panel)) = up(cx) else { return };
+    let made = panel.update(cx, |this, _| {
+        this.steps = by;
+        if keys.is_some() {
+            this.switching = Switching::Held;
+        }
+    });
+    let (Some(keys), Ok(())) = (keys, made) else { return };
+    let presses = crate::switcher::Presses::of(keys);
+    let since = Instant::now();
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_millis(8)).await;
+            // (In this order: pressed, then let go.)
+            let held = keys.held();
+            let pressed = presses.take();
+            let done = handle.update(cx, |_, window, cx| {
+                panel.update(cx, |this, cx| this.switch(pressed, held, since.elapsed() >= HELD, window, cx))
+            });
+            // (Or gone: a row was clicked.)
+            if !matches!(done, Ok(Ok(false))) {
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 /// The windows listed once, off the main thread, so the first time Switch
@@ -2784,7 +2839,7 @@ fn results(text: &str, mode: Mode, search: &crate::search::Search, extra: Extra)
 }
 
 /// Emoji matching `q` (or all, the ones used lately first), by section.
-/// The windows open, front to back (see `macos::app_windows`), or those
+/// The windows open, the last used first (see `switcher`), or those
 /// whose title or app matches what's typed, best first. Each with its app's
 /// icon, and whether it's minimized or hidden.
 fn window_results(q: &str) -> (Vec<Item>, Vec<(usize, SharedString)>) {
@@ -2798,6 +2853,7 @@ fn window_results(q: &str) -> (Vec<Item>, Vec<(usize, SharedString)>) {
         );
         return (vec![allow], Vec::new());
     };
+    let windows = crate::switcher::by_use(windows);
     let q = q.to_lowercase();
     let mut found: Vec<(f32, macos::AppWindow)> = windows
         .into_iter()
@@ -2806,7 +2862,7 @@ fn window_results(q: &str) -> (Vec<Item>, Vec<(usize, SharedString)>) {
             score.map(|s| (s, w))
         })
         .collect();
-    // (Typed: the best first; else as they're stacked.)
+    // (Typed: the best first; else the last used.)
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
     let items: Vec<Item> = found
         .into_iter()
@@ -2825,7 +2881,7 @@ fn window_results(q: &str) -> (Vec<Item>, Vec<(usize, SharedString)>) {
                 subtitle: format!("{}{state}", w.app),
                 kind: "Window",
                 icon: Icon::Of(w.path),
-                run: commands::Run::FocusWindow { pid: w.pid, id: w.id },
+                run: commands::Run::FocusWindow { pid: w.pid, id: w.id, here: !(w.minimized || w.hidden || w.elsewhere) },
                 confirm: None,
                 key: None,
             })
@@ -2858,9 +2914,9 @@ fn emoji_results(q: &str) -> (Vec<Item>, Vec<(usize, SharedString)>) {
     (items, sections)
 }
 
-/// Switch Window, from its shortcut: while its keys are held (and once
-/// they're let go, before the windows are listed: then it switches as
-/// soon as they are), and how many more times it was pressed till then.
+/// Switch Window, from its shortcut (see `switch_window`): while its keys
+/// are held, or once they're let go: it switches as soon as the windows are
+/// listed.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 enum Switching {
     #[default]
@@ -2881,9 +2937,9 @@ pub struct QuickPanel {
     images: Entity<RetainAllImageCache>,
     beside: Vec<PathBuf>,
     switching: Switching,
-    /// Switch Window's shortcut pressed again before the windows were
-    /// listed: how many windows on from the one picked first.
-    steps: usize,
+    /// Which window's picked once they're listed: so many on from the one
+    /// you're in (pressed again meanwhile, one more).
+    steps: isize,
     /// The app in front when it came up (what Return pastes into).
     front: Option<String>,
     /// The repo you're in as it came up: its window's folder's, or the
@@ -2919,6 +2975,9 @@ pub struct QuickPanel {
     palette: Palette,
     /// Set up as a panel (no window buttons) and shown (`appear`).
     native: bool,
+    /// Shown without the keyboard: Switch Window's keys are held, and the
+    /// app you're in stays in front, as with ⌘Tab.
+    unfocused: bool,
     /// Its window's NSView.
     view: *mut std::ffi::c_void,
     height: f32,
@@ -3017,7 +3076,7 @@ impl QuickPanel {
             images: RetainAllImageCache::new(cx),
             beside: Vec::new(),
             switching: Switching::No,
-            steps: 0,
+            steps: 1,
             front: macos::front_app().map(|(name, _)| name),
             repo: opened_in.as_deref().and_then(crate::dev::repo_at),
             input,
@@ -3038,6 +3097,7 @@ impl QuickPanel {
             origin,
             palette: Palette::for_window(window),
             native: false,
+            unfocused: false,
             view,
             height: 0.,
             task: Task::ready(()),
@@ -3124,14 +3184,19 @@ impl QuickPanel {
                         // (The windows: the one before the window you're in, as
                         // ⌘Tab picks the app before; on, if its shortcut was
                         // pressed again meanwhile.)
-                        if this.mode == Mode::Windows && this.searched.trim().is_empty() && this.items.len() > 1 {
-                            this.selected = (1 + std::mem::take(&mut this.steps)) % this.items.len();
+                        if this.mode == Mode::Windows && this.searched.trim().is_empty() && !this.items.is_empty() {
+                            // (None on this desktop: on from before the first.)
+                            let here = matches!(this.items.first(), Some(Item::Command(Command { run: commands::Run::FocusWindow { here: true, .. }, .. })));
+                            this.selected = (this.steps - isize::from(!here)).rem_euclid(this.items.len() as isize) as usize;
                         }
                     }
                     // (Half a query, like "ext:": what was found stays.)
                     Err(e) => this.error = Some(e.into()),
                 }
-                this.appear(cx);
+                // (Switch Window's keys held: in a moment, if they still are.)
+                if this.switching == Switching::No {
+                    this.appear(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -3295,13 +3360,54 @@ impl QuickPanel {
         }
     }
 
-    /// Switch Window's shortcut pressed again: the next window (or, if
-    /// they're not listed yet, once they are).
-    fn next_window(&mut self, cx: &mut Context<Self>) {
-        if self.items.is_empty() {
-            self.steps += 1;
+    /// Switch Window, while its keys are held: what was pressed since the
+    /// last time, whether they still are, and `shown`: for long enough to
+    /// show the list. True once it's over.
+    fn switch(&mut self, pressed: Vec<crate::switcher::Press>, held: bool, shown: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use crate::switcher::Press;
+        if self.switching == Switching::No {
+            return true;
+        }
+        for press in pressed {
+            match press {
+                Press::Step(by) => self.next_window(by, cx),
+                Press::Choose => self.switching = Switching::LetGo,
+                Press::Cancel => {
+                    // (Without the keyboard, it has none to give back.)
+                    if self.native && !self.unfocused { self.close(window, cx) } else { self.close_keeping_focus(window, cx) }
+                    return true;
+                }
+            }
+        }
+        if !held {
+            self.switching = Switching::LetGo;
+        }
+        // (Not listed yet: once they are.)
+        if self.finding {
+            return false;
+        }
+        if self.switching == Switching::LetGo {
+            self.switching = Switching::No;
+            if self.items.is_empty() {
+                self.close_keeping_focus(window, cx);
+            } else {
+                self.choose(self.selected, false, window, cx);
+            }
+            return true;
+        }
+        if shown {
+            self.appear(cx);
+        }
+        false
+    }
+
+    /// Switch Window's shortcut pressed again: the next window (`by` 1; -1:
+    /// the one before), or, if they're not listed yet, once they are.
+    fn next_window(&mut self, by: isize, cx: &mut Context<Self>) {
+        if self.finding {
+            self.steps += by;
         } else {
-            self.step(1, cx);
+            self.step(by, cx);
         }
     }
 
@@ -3311,7 +3417,7 @@ impl QuickPanel {
         if mode != Mode::Extension {
             self.pages.clear();
         }
-        (self.switching, self.steps) = (Switching::No, 0);
+        (self.switching, self.steps) = (Switching::No, 1);
         (self.acting, self.confirming) = (None, None);
         self.input.update(cx, |i, cx| {
             i.set_value("", window, cx);
@@ -4071,13 +4177,17 @@ impl QuickPanel {
             cx.default_global::<Seed>().1 = height;
         }
         let view = self.view;
+        self.unfocused = self.switching != Switching::No;
+        let focused = !self.unfocused;
         // (A task, not now: setting it up resizes it, which calls back into
         // the window. Resized, or what it shows changed since it was made,
         // it's drawn again as it's shown; else what was drawn then is.)
         cx.spawn_with_priority(Priority::High, async move |_| {
             macos::panel_prepare(view, RADIUS as f64, height as f64);
-            macos::panel_present(view);
-            macos::panel_take_focus(view);
+            macos::panel_present(view, focused);
+            if focused {
+                macos::panel_take_focus(view);
+            }
         })
         .detach();
     }
@@ -4876,12 +4986,6 @@ impl Render for QuickPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.picture_picked(cx);
         self.keep_beside(window, cx);
-        // (Switch Window's keys let go before the windows were listed: now
-        // they are, it switches.)
-        if self.switching == Switching::LetGo && !self.items.is_empty() {
-            self.switching = Switching::No;
-            cx.defer_in(window, |this, window, cx| this.choose(this.selected, false, window, cx));
-        }
         let palette = self.palette;
         let note = self.note(cx);
         // Once shown (`appear`), sized to what it shows. (After this frame,
@@ -4949,17 +5053,6 @@ impl Render for QuickPanel {
         let card = palette.sidebar.opacity(if dark { 0.68 } else { 0.5 });
         div()
             .size_full()
-            // Switch Window's keys let go: the window picked, as ⌘Tab's.
-            .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, window, cx| {
-                if this.switching == Switching::Held && !e.modifiers.modified() {
-                    if this.items.is_empty() {
-                        this.switching = Switching::LetGo;
-                    } else {
-                        this.switching = Switching::No;
-                        this.choose(this.selected, false, window, cx);
-                    }
-                }
-            }))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
                 this.step(1, cx);
                 cx.stop_propagation();

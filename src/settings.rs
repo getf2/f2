@@ -339,6 +339,9 @@ pub struct Settings {
     /// by its key, an app or a folder ("open:<path>"), a quicklink or a
     /// snippet ("quicklink:<name>"). See `keyboard`.
     pub shortcuts: std::collections::BTreeMap<String, String>,
+    /// Switch Window on ⌘Tab too, not macOS's own (in beta: with `beta`
+    /// too). See `switcher`.
+    pub switch_window_cmd_tab: bool,
     /// F2's own keys changed from Finder's: by action ("finder::GoBack"),
     /// the keys it has instead (none, maybe). See `keymap`.
     pub window_keys: std::collections::BTreeMap<String, Vec<String>>,
@@ -742,6 +745,7 @@ impl Default for Settings {
             window_gap: 0.,
             window_drag: DragKeys::ControlCommand,
             shortcuts: Default::default(),
+            switch_window_cmd_tab: false,
             window_keys: Default::default(),
             quicklinks: quicklinks(),
             snippets: snippets(),

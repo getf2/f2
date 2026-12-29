@@ -142,7 +142,12 @@ pub enum Run {
     /// The text selected in the app in front, its spelling fixed in place.
     FixSpelling,
     /// An app's window brought forward (Quick Open's Windows list).
-    FocusWindow { pid: i32, id: u32 },
+    FocusWindow {
+        pid: i32,
+        id: u32,
+        /// It's on this desktop, and shown.
+        here: bool,
+    },
     /// An app quit, then opened again.
     RestartApp { pid: i32, path: PathBuf, name: String },
     /// The text selected in the app Quick Open came up over: what to do
@@ -622,7 +627,7 @@ fn catalog() -> Vec<(&'static str, Command)> {
     ));
     all.push((
         "switch window windows switcher alt tab all open windows|switch window|switch windows|window switcher",
-        command("windows".into(), "Switch Window".into(), "Every window open, front to back", "Command", Icon::Tile("macwindow.on.rectangle", WINDOWS), Run::Mode(crate::quick_panel::Mode::Windows)),
+        command("windows".into(), "Switch Window".into(), "Every window open, the last used first", "Command", Icon::Tile("macwindow.on.rectangle", WINDOWS), Run::Mode(crate::quick_panel::Mode::Windows)),
     ));
     all.push((
         "clipboard history paste copied pasteboard",
@@ -1142,11 +1147,12 @@ pub fn run(run: Run, cx: &mut App) -> bool {
         }
         Run::Fill(_) | Run::Snippet(_) | Run::PastePlain | Run::UseSelection | Run::PasteText(_) => {}
         Run::FixSpelling => crate::quick_panel::fix_spelling(cx),
-        Run::FocusWindow { pid, id } => {
+        Run::FocusWindow { pid, id, .. } => {
             // (Off the main thread: it asks the app, F2 too for its own.
             // And Quick Open not giving the keyboard back: that app's
             // coming forward.)
-            std::thread::spawn(move || macos::focus_window(pid, id));
+            let at_once = crate::settings::Settings::get(cx).beta;
+            std::thread::spawn(move || crate::switcher::focus(pid, id, at_once));
             return true;
         }
         Run::SleepTimer { then, secs } => crate::timers::start_sleep(then, secs, cx),

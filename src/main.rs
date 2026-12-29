@@ -80,6 +80,7 @@ mod snippets;
 mod store;
 mod status_item;
 mod sun;
+mod switcher;
 mod style;
 mod takeover;
 mod terminal;
@@ -249,6 +250,8 @@ fn main() {
         continuity::init(cx);
         clips::init(cx);
         windows::init(cx);
+        // (The keys first, then macOS's own off for them.)
+        switcher::init(cx);
         desktops::init(cx);
         snippets::init(cx);
         dictation::init(cx);

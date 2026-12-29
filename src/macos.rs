@@ -71,6 +71,11 @@ unsafe extern "C" {
     fn nf_quit_app(pid: i32, force: bool) -> bool;
     fn nf_hide_app(pid: i32) -> bool;
     fn nf_modifiers_held() -> bool;
+    fn nf_keys_held(flags: u64) -> bool;
+    fn nf_switch_keys(held: u64, pressed: Option<extern "C" fn(key: i32, shift: bool)>);
+    fn nf_front_window() -> u32;
+    fn nf_watch_fronts(changed: extern "C" fn());
+    fn nf_window_desktop(number: u32) -> i32;
     fn nf_automation(bundle: *const c_char, ask: bool) -> i32;
     fn nf_folder_icon_tinted(path: *const c_char, px: u32, rgb: u32) -> *mut u8;
     fn nf_tag_tinting() -> bool;
@@ -89,7 +94,7 @@ unsafe extern "C" {
     fn nf_in_front() -> bool;
     fn nf_panel_fit(view: *mut std::ffi::c_void, height: f64);
     fn nf_panel_drag(view: *mut std::ffi::c_void, tallest: f64, home: f64, moved: extern "C" fn(f64, f64));
-    fn nf_panel_present(view: *mut std::ffi::c_void);
+    fn nf_panel_present(view: *mut std::ffi::c_void, key: bool);
     fn nf_panel_prepare(view: *mut std::ffi::c_void, radius: f64, height: f64);
     fn nf_screen_with_pointer() -> u32;
     fn nf_screen_with_front_window() -> u32;
@@ -1096,8 +1101,8 @@ pub fn panel_prepare(view: *mut std::ffi::c_void, radius: f64, height: f64) {
 }
 
 /// A panel made hidden drawn now, then put in front: on screen whole.
-pub fn panel_present(view: *mut std::ffi::c_void) {
-    unsafe { nf_panel_present(view) }
+pub fn panel_present(view: *mut std::ffi::c_void, key: bool) {
+    unsafe { nf_panel_present(view, key) }
 }
 
 /// The screen the pointer's on (its display id).
@@ -1155,6 +1160,12 @@ pub fn desktops() -> Option<Desktops> {
     let (mut kinds, mut at, mut display) = ([0; 64], 0, 0);
     let n = unsafe { nf_desktops(kinds.as_mut_ptr(), kinds.len() as i32, &mut at, &mut display) };
     (n > 0).then(|| Desktops { kinds: kinds[..n as usize].to_vec(), at: at as usize, display })
+}
+
+/// Which of `desktops` a window's on (by its number); None if it's on none
+/// of these.
+pub fn window_desktop(id: u32) -> Option<usize> {
+    usize::try_from(unsafe { nf_window_desktop(id) }).ok()
 }
 
 /// Go so many desktops right, or left, at once (see desktops.m). Never past
@@ -1389,6 +1400,22 @@ pub fn post_paste() {
 /// Whether ⌘, ⇧, ⌥ or ⌃ is held down now (a shortcut's, still).
 pub fn modifiers_held() -> bool {
     unsafe { nf_modifiers_held() }
+}
+
+/// Whether all of these keys (as CGEventFlags) are held down now.
+pub fn keys_held(flags: u64) -> bool {
+    unsafe { nf_keys_held(flags) }
+}
+
+/// From now on, while `held` (as CGEventFlags) are, keys pressed go to
+/// `pressed`, on another thread, and not to the app in front.
+pub fn switch_keys(held: u64, pressed: extern "C" fn(key: i32, shift: bool)) {
+    unsafe { nf_switch_keys(held, Some(pressed)) }
+}
+
+/// And no more.
+pub fn switch_keys_done() {
+    unsafe { nf_switch_keys(0, None) }
 }
 
 /// Whether this app may take screenshots (Screen Recording, in System
@@ -2550,6 +2577,17 @@ pub fn app_windows() -> Option<Vec<AppWindow>> {
         eprintln!("windows: couldn't read the list: {e}");
         Vec::new()
     }))
+}
+
+/// The window you're in, by its number.
+pub fn front_window() -> Option<u32> {
+    Some(unsafe { nf_front_window() }).filter(|id| *id != 0)
+}
+
+/// Hear each time an app comes forward, or another desktop (from now on;
+/// asked again, nothing more). On the main thread.
+pub fn watch_fronts(changed: extern "C" fn()) {
+    unsafe { nf_watch_fronts(changed) }
 }
 
 /// Bring an app's window forward (see `app_windows`), its app in front:

@@ -298,7 +298,7 @@ fn present(handle: AnyWindowHandle, place: Option<(u32, f32, f32)>, cx: &mut App
         if let Some((display, width, height)) = place {
             crate::macos::panel_bare(view);
             crate::macos::terminal_window(view, display, width, height);
-            crate::macos::panel_present(view);
+            crate::macos::panel_present(view, true);
         }
         crate::macos::panel_take_focus(view);
     })

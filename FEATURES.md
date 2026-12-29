@@ -296,7 +296,7 @@ more detail.
   - Center, smaller and larger, next and previous display, restore, full screen.
 - Rectangle's or Spectacle's shortcuts set up in one click, or record your own. Optional gap around windows.
 - **Drag a window with keys held** (⌃⌘, or ⌥⌘, ⌃⌥, or off, in Settings › Windows): drag from anywhere in a window to move it, or from near an edge or a corner to size it from there. The app underneath never sees the click.
-- **Switch Window**: every window open, not just apps as ⌘Tab has them, front to back (minimized, hidden and those on other desktops too, marked; picking one there goes to its desktop), with a picture of the one picked beside the list (with Screen Recording allowed; a minimized one, its app's icon). Type to find one by its title or app. Give it a shortcut (⌥Tab, say) in Settings › Keyboard: hold its modifier, press again to go on, let go to switch, as ⌘Tab does.
+- **Switch Window**: every window open, not just apps as ⌘Tab has them, the last used first (minimized, hidden and those on other desktops too, marked; picking one there goes to its desktop), with a picture of the one picked beside the list (with Screen Recording allowed; a minimized one, its app's icon). Type to find one by its title or app. Give it a shortcut (⌥Tab, say) in Settings › Keyboard: hold its modifier, press again to go on, let go to switch, as ⌘Tab does. (A quick press only switches, its list never shown; held, the arrows go through it too, and escape is never mind.)
 
 ## Dictation
 - **Hold a key, speak, let go** (Settings › Dictation; macOS 26): what you said is typed where you're typing, in any app. Apple's own speech recognition does it, on the Mac: nothing is sent anywhere and no recording is kept.
@@ -354,13 +354,14 @@ more detail.
 - **Light**: a look every 2 seconds (or 1, or 5), by one low-priority thread, and none while the screen's asleep. Apps are only looked at while the menu's open.
 -->
 
-<!-- Switching desktops at once is in builds but in beta: there only with Settings › Advanced › "Turn on beta features", till it's out. Then take this comment away (and Tab::beta's Desktops, and settings' beta gate in desktops.rs).
+<!-- Switching desktops at once is in builds but in beta: there only with Settings › Advanced › "Turn on beta features", till it's out. Then take this comment away (and Tab::beta's Desktops, and settings' beta gates in desktops.rs, switcher.rs and commands.rs's FocusWindow).
 
 ## Desktops
 - **Switch desktops without the slide** (Settings › Desktops): the next, the one before, or straight to any of the first nine, at once. Reduce Motion stays as it is, so web pages and apps still move.
 - **macOS's own keys, in one click** (⌃← ⌃→, ⌃1, ⌃2…), or record your own. macOS's shortcuts with the same keys are off while F2 is open, and back when it quits.
 - Quick Open has them too ("desktop 2", "next desktop"). Apps in full screen count as the next or the one before, as in Mission Control.
 - With more than one display, they switch the one the pointer's on. Swiping on the trackpad still slides.
+- **Switch Window on ⌘Tab** (Settings › Windows): every window instead of every app, the last used first, those on other desktops too, and there at once. ⇧⌘Tab goes back. macOS's own ⌘Tab is off meanwhile: it's back when it's turned off, or F2 quits.
 - After [InstantSpaceSwitcher](https://github.com/jurplel/InstantSpaceSwitcher), by jurplel.
 -->
 

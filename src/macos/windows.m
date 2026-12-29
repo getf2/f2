@@ -518,6 +518,87 @@ bool nf_window_focus(int32_t pid, uint32_t number) {
     }
 }
 
+// The window you're in: the frontmost one of the app in front (0: none).
+uint32_t nf_front_window(void) {
+    @autoreleasepool {
+        pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+        NSArray *stacked = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        for (NSDictionary *w in stacked) {
+            CGRect bounds = CGRectZero;
+            CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge NSString *)kCGWindowBounds], &bounds);
+            // (Not an app's bars and 1×1 helpers.)
+            if ([w[(__bridge NSString *)kCGWindowOwnerPID] intValue] == front && [w[(__bridge NSString *)kCGWindowLayer] intValue] == 0 && bounds.size.width >= 200 && bounds.size.height >= 120) {
+                return [w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+            }
+        }
+        return 0;
+    }
+}
+
+// `changed` each time an app comes forward, or another desktop does. (Asked
+// for once: again does nothing.)
+void nf_watch_fronts(void (*changed)(void)) {
+    static bool watching;
+    if (watching) return;
+    watching = true;
+    for (NSNotificationName name in @[NSWorkspaceDidActivateApplicationNotification, NSWorkspaceActiveSpaceDidChangeNotification]) {
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:name object:nil queue:nil usingBlock:^(__unused NSNotification *note) { changed(); }];
+    }
+}
+
+// While Switch Window's keys are held, the keys pressed are its own, not the
+// app's in front (⌘Q would quit it): each goes to `pressed`, with whether ⇧
+// is down, and no further. On its own thread; `held` (as CGEventFlags): any
+// of these let go, they're the app's again, whatever F2 is up to.
+static CFMachPortRef switchTap;
+static _Atomic(uint64_t) switchHeld;
+static void (*switchPressed)(int32_t key, bool shift);
+
+static CGEventRef switch_event(__unused CGEventTapProxy proxy, CGEventType type, CGEventRef event, __unused void *info) {
+    uint64_t held = switchHeld;
+    if (type != kCGEventKeyDown) {
+        if (held && (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput)) CGEventTapEnable(switchTap, true);
+        return event;
+    }
+    CGEventFlags flags = CGEventGetFlags(event);
+    if (!held || (flags & held) != held) return event;
+    switchPressed((int32_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode), (flags & kCGEventFlagMaskShift) != 0);
+    return NULL;
+}
+
+// (`held` 0: no more.)
+void nf_switch_keys(uint64_t held, void (*pressed)(int32_t key, bool shift)) {
+    if (!held) {
+        switchHeld = 0;
+        if (switchTap) CGEventTapEnable(switchTap, false);
+        return;
+    }
+    switchPressed = pressed;
+    switchHeld = held;
+    if (switchTap) {
+        CGEventTapEnable(switchTap, true);
+        return;
+    }
+    // (None without Accessibility.)
+    CFMachPortRef tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, CGEventMaskBit(kCGEventKeyDown), switch_event, NULL);
+    if (!tap) return;
+    switchTap = tap;
+    NSThread *thread = [[NSThread alloc] initWithBlock:^{
+      CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+      CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+      CFRelease(source);
+      CFRunLoopRun();
+    }];
+    thread.name = @"F2 switching keys";
+    thread.qualityOfService = NSQualityOfServiceUserInteractive;
+    [thread start];
+}
+
+// Whether all of these (CGEventFlags) are held down now.
+bool nf_keys_held(uint64_t flags) {
+    return (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & flags) == flags;
+}
+
 // How tall a window's title bar is (with no toolbar, as a disk image's
 // window has): what's under it is that much less than the window.
 double nf_titlebar_height(void) {

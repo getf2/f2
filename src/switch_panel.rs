@@ -41,6 +41,9 @@ const GAP: f32 = 4.;
 const INSET: f32 = 9.;
 /// A window's app and title, over its picture.
 const HEADER: f32 = 26.;
+/// The close button, and how far it is from the edges of the window's corner.
+const CLOSE: f32 = 22.;
+const CORNER: f32 = 5.;
 /// The title of the one picked, under the icons, and the room for it.
 const CAPTION: f32 = 34.;
 const CAPTION_WIDTH: f32 = 440.;
@@ -620,7 +623,7 @@ impl SwitchPanel {
         Some(div().px(px(7.)).py(px(2.)).rounded(px(6.)).bg(black().opacity(0.62)).text_size(px(11.)).line_height(px(15.)).text_color(white()).child(away))
     }
 
-    /// Closes it: on its picture's corner, while the pointer's on it.
+    /// Closes it: in its corner, while the pointer's on it.
     fn close_button(&self, tile: &Tile, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let id = tile.window.id;
         (tile.closes && !tile.closing).then(|| {
@@ -628,7 +631,7 @@ impl SwitchPanel {
                 .id(("close", id as usize))
                 .role(Role::Button)
                 .aria_label(format!("Close {}", tile.title()))
-                .size(px(24.))
+                .size(px(CLOSE))
                 .rounded_full()
                 // (Dark whatever's under it, as `away`, with an edge for a
                 // dark picture.)
@@ -670,29 +673,32 @@ impl SwitchPanel {
                     .child(div().absolute().inset_0().rounded(px(6.)).border_1().border_color(palette.label.opacity(0.14))),
                 None => shape.rounded(px(6.)).bg(palette.label.opacity(0.06)).flex().items_center().justify_center().children(self.icon(tile, (tall * 0.4).round(), cx)),
             }
-            .children(self.away(tile).map(|away| div().absolute().left(px(6.)).bottom(px(6.)).child(away)))
-            .children(close.map(|close| close.absolute().right(px(6.)).top(px(6.))));
+            .children(self.away(tile).map(|away| div().absolute().left(px(6.)).bottom(px(6.)).child(away)));
             div()
                 .flex()
                 .flex_col()
                 .child(
                     div()
+                        .id(("title", tile.window.id as usize))
                         .h(px(HEADER))
                         .pb(px(6.))
                         .flex()
                         .items_center()
                         .gap(px(6.))
+                        // (Room for the close button.)
+                        .when(tile.closes && !tile.closing, |d| d.group_hover("window", |s| s.pr(px(CORNER + CLOSE + 4. - INSET))))
                         .children(self.icon(tile, 18., cx))
                         .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(tile.title())),
                 )
                 .child(div().w(px(wide)).h(px(tall)).flex().items_center().justify_center().child(picture))
                 .into_any_element()
         } else {
-            div().relative().size(px(tall)).children(self.icon(tile, tall, cx)).children(close.map(|close| close.absolute().right(px(-5.)).top(px(-5.)))).into_any_element()
+            div().size(px(tall)).children(self.icon(tile, tall, cx)).into_any_element()
         };
         div()
             .id(("window", tile.window.id as usize))
             .group("window")
+            .relative()
             .role(Role::Button)
             .aria_label(tile.title())
             .w(px(self.layout.widths[at]))
@@ -705,6 +711,8 @@ impl SwitchPanel {
             .when(!on, |d| d.hover(|s| s.bg(palette.label.opacity(0.05))))
             .when(tile.closing, |d| d.opacity(0.35))
             .child(shown)
+            // (From inside its border, 2 wide.)
+            .children(close.map(|close| close.absolute().right(px(CORNER - 2.)).top(px(CORNER - 2.))))
             .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| this.point(at, e.position, cx)))
             // (Not a double click's second, on the close button of one that
             // was here.)

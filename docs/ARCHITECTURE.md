@@ -170,7 +170,8 @@ Behind Settings › Advanced › "Turn on beta features" till they're done.
   notarized DMG and Sparkle's appcast (`scripts/dmg-settings.py`,
   `scripts/render-dmg-background.swift`), also in a job
   (`.lunchbox/workflows/release.yml`, with `scripts/ci-keychain.sh` and
-  `scripts/release-keys.sh`); `scripts/sparkle.sh` gets Sparkle;
+  `scripts/release-keys.sh`); `scripts/publish-draft.sh` puts what that job
+  made online (`.lunchbox/workflows/publish.yml`); `scripts/sparkle.sh` gets Sparkle;
   `scripts/licenses.py` the acknowledgements; `scripts/render-icon.swift` the icon.
 - `assets/`: the icon, fonts, the welcome's pictures, cities and emoji,
   typing's word lists and the terminal's themes.

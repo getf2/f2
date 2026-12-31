@@ -1,8 +1,8 @@
 # F2 released by a job (lunchboxci.com) on a Mac of ours: built for Apple
 # silicon and Intel, signed, notarized by Apple, and put on GitHub as a
 # draft, with Sparkle's appcast. A draft is only for who can push here, and
-# no F2 updates to it: that looks at download.getf2.com, which
-# scripts/release-macos.sh --publish fills.
+# no F2 updates to it: that looks at download.getf2.com, where the workflow
+# Publish puts it once you've opened it.
 name: Release
 
 on: workflow_dispatch

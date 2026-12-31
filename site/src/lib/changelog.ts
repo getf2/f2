@@ -19,6 +19,27 @@ export type Release = {
 
 export const RELEASES: Release[] = [
   {
+    version: '0.2.5',
+    date: '2026-12-31',
+    title: 'Quicker, and lighter',
+    summary: 'Quick Open shows what it finds sooner, big deletes and undos no longer freeze the window, and F2 takes less memory and does less in the background.',
+    art: { paint: 'terraces', y: '50%' },
+    improved: [
+      'Quick Open shows each result as it’s found, rather than waiting for the slowest one.',
+      'Delete Immediately, Undo, Redo and Put Back no longer freeze the window, however big the folder.',
+      'Switch Window comes up sooner, with the windows you used last first, those on other desktops too. A quick press goes straight to the last one.',
+      'Folders with thousands of files sort quicker, and columns scroll more easily.',
+      'Search keeps up with your disk for about half the work, and closed tabs and previews give their memory back.',
+    ],
+    fixed: [
+      'Put Back no longer replaces a new file with the same name: it says there’s another in its place.',
+      'An undo that stops part way can be redone, and what it put in the Trash can be put back.',
+      'Switch Window no longer lists windows you’ve closed, and says when one is minimized.',
+      'When you replaced a folder with another of the same name, search could go on finding the old one’s files.',
+      'Of two quick changes in Settings, the first could be the one that was kept.',
+    ],
+  },
+  {
     version: '0.2.4',
     date: '2026-12-27',
     title: 'Steadier',

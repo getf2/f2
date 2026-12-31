@@ -25,7 +25,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder as _;
@@ -41,6 +40,7 @@ use crate::listing::Entry;
 use crate::macos;
 use crate::recent::{self, Chosen};
 use crate::settings::Settings;
+use crate::switcher::Press;
 use crate::tools::{self, Kind};
 use crate::style::{MEDIUM, Palette, SEMIBOLD, symbol};
 
@@ -356,6 +356,7 @@ pub fn init(cx: &mut App) {
                 if let Some(panel) = cx.try_global::<Up>().and_then(|up| up.0.clone()).and_then(|(_, panel)| panel.upgrade()) {
                     panel.update(cx, |_, cx| cx.notify());
                 }
+                crate::switch_panel::icon_ready(cx);
             });
         }
     })
@@ -476,15 +477,41 @@ pub fn is_up(cx: &App) -> bool {
     cx.try_global::<Up>().is_some_and(|up| up.0.is_some())
 }
 
-/// How long Switch Window's keys are held before its list is shown: a quick
-/// press only switches.
-const HELD: Duration = Duration::from_millis(60);
+/// Gone, if it's up, the app it took the keyboard from given it back.
+pub fn take_down(cx: &mut App) {
+    let Some((handle, _)) = cx.try_global::<Up>().and_then(|up| up.0.clone()) else { return };
+    cx.set_global(Up(None));
+    if handle.update(cx, |_, window, _| window.remove_window()).is_ok() {
+        macos::panel_give_back();
+    }
+}
+
+/// An app's icon (from those kept for the panel), `px` pixels square; asked
+/// for, if it isn't there yet.
+pub fn kept_icon(entry: &Entry, px: u32, cx: &mut App) -> Option<crate::icons::Shown> {
+    cx.global_mut::<PanelIcons>().0.get(entry, px)
+}
+
+/// The panel's color: the system's material behind it (blurred, tinted as
+/// the system tints popovers), under the sidebar's color, enough of it that a
+/// white window behind doesn't wash a dark panel out to gray (as Raycast
+/// keeps its dark).
+pub fn panel_color(palette: &Palette, window: &Window) -> Hsla {
+    let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    palette.sidebar.opacity(if dark { 0.68 } else { 0.5 })
+}
 
 /// Switch Window, by its shortcut: the window used before the one you're in
 /// (`back`: the one longest ago). Pressed again, on from there. Its keys let
 /// go, it switches, as ⌘Tab does (`keys` None: there are none to hold, and
 /// its list stays, till Return).
 pub fn switch_window(back: bool, keys: Option<crate::switcher::Keys>, cx: &mut App) {
+    // (Settings have it look otherwise, while they're held.)
+    if let Some(keys) = keys
+        && crate::switch_panel::on(cx)
+    {
+        return crate::switch_panel::switch(back, keys, cx);
+    }
     let by = if back { -1 } else { 1 };
     let up = |cx: &App| cx.try_global::<Up>().and_then(|up| up.0.clone());
     let there = up(cx).and_then(|(handle, panel)| {
@@ -519,27 +546,7 @@ pub fn switch_window(back: bool, keys: Option<crate::switcher::Keys>, cx: &mut A
         }
     });
     let (Some(keys), Ok(())) = (keys, made) else { return };
-    let presses = crate::switcher::Presses::of(keys);
-    let since = Instant::now();
-    cx.spawn(async move |cx| {
-        loop {
-            // (Just as it's to be shown, once.)
-            let left = HELD.saturating_sub(since.elapsed());
-            let wait = Duration::from_millis(8);
-            cx.background_executor().timer(if left.is_zero() { wait } else { left.min(wait) }).await;
-            // (In this order: pressed, then let go.)
-            let held = keys.held();
-            let pressed = presses.take();
-            let done = handle.update(cx, |_, window, cx| {
-                panel.update(cx, |this, cx| this.switch(pressed, held, since.elapsed() >= HELD, window, cx))
-            });
-            // (Or gone: a row was clicked.)
-            if !matches!(done, Ok(Ok(false))) {
-                return;
-            }
-        }
-    })
-    .detach();
+    crate::switcher::hold(keys, handle, panel, cx);
 }
 
 /// The windows listed once, off the main thread, so the first time Switch
@@ -3365,47 +3372,6 @@ impl QuickPanel {
         }
     }
 
-    /// Switch Window, while its keys are held: what was pressed since the
-    /// last time, whether they still are, and `shown`: for long enough to
-    /// show the list. True once it's over.
-    fn switch(&mut self, pressed: Vec<crate::switcher::Press>, held: bool, shown: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        use crate::switcher::Press;
-        if self.switching == Switching::No {
-            return true;
-        }
-        for press in pressed {
-            match press {
-                Press::Step(by) => self.next_window(by, cx),
-                Press::Choose => self.switching = Switching::LetGo,
-                Press::Cancel => {
-                    // (Without the keyboard, it has none to give back.)
-                    if self.native && !self.unfocused { self.close(window, cx) } else { self.close_keeping_focus(window, cx) }
-                    return true;
-                }
-            }
-        }
-        if !held {
-            self.switching = Switching::LetGo;
-        }
-        // (Not listed yet: once they are.)
-        if self.finding {
-            return false;
-        }
-        if self.switching == Switching::LetGo {
-            self.switching = Switching::No;
-            if self.items.is_empty() {
-                self.close_keeping_focus(window, cx);
-            } else {
-                self.choose(self.selected, false, window, cx);
-            }
-            return true;
-        }
-        if shown {
-            self.appear(cx);
-        }
-        false
-    }
-
     /// Switch Window's shortcut pressed again: the next window (`by` 1; -1:
     /// the one before), or, if they're not listed yet, once they are.
     fn next_window(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -4979,6 +4945,46 @@ impl QuickPanel {
     }
 }
 
+/// Switch Window's list, while its keys are held.
+impl crate::switcher::Holds for QuickPanel {
+    fn switch(&mut self, pressed: Vec<Press>, held: bool, shown: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.switching == Switching::No {
+            return true;
+        }
+        for press in pressed {
+            match press {
+                Press::Step(by) | Press::Row(by) => self.next_window(by, cx),
+                Press::Choose => self.switching = Switching::LetGo,
+                Press::Cancel => {
+                    // (Without the keyboard, it has none to give back.)
+                    if self.native && !self.unfocused { self.close(window, cx) } else { self.close_keeping_focus(window, cx) }
+                    return true;
+                }
+            }
+        }
+        if !held {
+            self.switching = Switching::LetGo;
+        }
+        // (Not listed yet: once they are.)
+        if self.finding {
+            return false;
+        }
+        if self.switching == Switching::LetGo {
+            self.switching = Switching::No;
+            if self.items.is_empty() {
+                self.close_keeping_focus(window, cx);
+            } else {
+                self.choose(self.selected, false, window, cx);
+            }
+            return true;
+        }
+        if shown {
+            self.appear(cx);
+        }
+        false
+    }
+}
+
 impl Drop for QuickPanel {
     fn drop(&mut self) {
         for file in self.pictures.values().flatten() {
@@ -5051,11 +5057,7 @@ impl Render for QuickPanel {
             Mode::Windows => "Search windows…".into(),
             Mode::Extension => self.page_placeholder().unwrap_or_default().into(),
         };
-        // The material behind (blurred, tinted as the system tints popovers),
-        // under the sidebar's color, enough of it that a white window behind
-        // doesn't wash a dark panel out to gray (as Raycast keeps its dark).
-        let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
-        let card = palette.sidebar.opacity(if dark { 0.68 } else { 0.5 });
+        let card = panel_color(&palette, window);
         div()
             .size_full()
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {

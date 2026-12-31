@@ -7,6 +7,7 @@
 #import <AppKit/AppKit.h>
 #import <QuickLookThumbnailing/QuickLookThumbnailing.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <dlfcn.h>
 #include <sys/xattr.h>
 
 static CGContextRef bgra_context(uint8_t *data, uint32_t w, uint32_t h) {
@@ -46,6 +47,52 @@ uint8_t *nf_type_icon(const char *ext, bool is_dir, uint32_t px) {
     @autoreleasepool {
         UTType *type = is_dir ? UTTypeFolder : [UTType typeWithFilenameExtension:@(ext)];
         return draw_icon([NSWorkspace.sharedWorkspace iconForContentType:type ?: UTTypeData], px);
+    }
+}
+
+// The window `number` as it is now, without its shadow, drawn to fit `*w` by
+// `*h` pixels (which are then its size). The window server's own picture of
+// it, those on other desktops and minimized ones too: about 10 ms, a tenth
+// of what running screencapture takes. `best`: from every pixel it has, on a
+// Retina screen, not one for each point. NULL without Screen Recording, or
+// if macOS no longer has this (it's private: AltTab's way too). Waits: not
+// on the main thread.
+uint8_t *nf_window_picture(uint32_t number, bool best, uint32_t *w, uint32_t *h) {
+    static int32_t (*connection)(void);
+    static CFArrayRef (*capture)(int32_t, const uint32_t *, int32_t, uint32_t);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      void *lib = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+      if (!lib) return;
+      connection = dlsym(lib, "SLSMainConnectionID");
+      capture = dlsym(lib, "SLSHWCaptureWindowList");
+    });
+    if (!connection || !capture || !*w || !*h) return NULL;
+    @autoreleasepool {
+        // (1 << 11: all of it, what's off the screen's edge too.)
+        CFArrayRef taken = capture(connection(), &number, 1, 1 << 11 | (best ? 1 << 8 : 1 << 9));
+        if (!taken) return NULL;
+        CGImageRef image = CFArrayGetCount(taken) ? (CGImageRef)CFArrayGetValueAtIndex(taken, 0) : NULL;
+        size_t iw = image ? CGImageGetWidth(image) : 0, ih = image ? CGImageGetHeight(image) : 0;
+        uint8_t *data = NULL;
+        // (An empty one, 1 by 1, for a window that's going.)
+        if (iw > 1 && ih > 1) {
+            double fit = fmin(1, fmin((double)*w / iw, (double)*h / ih));
+            *w = (uint32_t)fmax(1, round(iw * fit));
+            *h = (uint32_t)fmax(1, round(ih * fit));
+            data = calloc((size_t)*w * *h, 4);
+            CGContextRef ctx = data ? bgra_context(data, *w, *h) : NULL;
+            if (ctx) {
+                CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+                CGContextDrawImage(ctx, CGRectMake(0, 0, *w, *h), image);
+                CGContextRelease(ctx);
+            } else {
+                free(data);
+                data = NULL;
+            }
+        }
+        CFRelease(taken);
+        return data;
     }
 }
 

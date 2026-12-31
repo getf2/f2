@@ -372,6 +372,88 @@ fn beta_tag(palette: &Palette) -> Div {
     div().px(px(5.)).rounded(px(4.)).border_1().border_color(palette.glass_border).text_size(px(10.)).text_color(palette.secondary).child("Beta")
 }
 
+/// How Switch Window looks while its keys are held: each look drawn small,
+/// to pick from, and how big its pictures or icons are.
+fn switch_look(settings: &Settings, palette: &Palette) -> Div {
+    use crate::settings::{SwitchLook, SwitchSize};
+    let palette = *palette;
+    let look = settings.switch_window_look;
+    let bit = |w: f32, h: f32| div().w(px(w)).h(px(h)).flex_shrink_0().rounded(px(2.)).bg(palette.label.opacity(0.22));
+    let drawn = |of: SwitchLook| match of {
+        SwitchLook::List => div()
+            .flex()
+            .gap(px(5.))
+            .child(div().flex().flex_col().gap(px(4.)).children((0..5).map(|i| bit(26., 4.).when(i == 1, |d| d.bg(palette.accent)))))
+            .child(bit(36., 36.).rounded(px(3.))),
+        SwitchLook::Previews => div().flex().flex_col().items_center().gap(px(5.)).children([[22., 28., 16.], [26., 18., 22.]].into_iter().enumerate().map(|(row, widths)| {
+            div().flex().gap(px(5.)).children(widths.into_iter().enumerate().map(move |(i, w)| bit(w, 17.).rounded(px(3.)).when((row, i) == (0, 1), |d| d.bg(palette.accent))))
+        })),
+        SwitchLook::Icons => div().flex().gap(px(5.)).children((0..4).map(|i| bit(14., 14.).rounded(px(4.)).when(i == 1, |d| d.bg(palette.accent)))),
+    };
+    let looks = SwitchLook::ALL.into_iter().enumerate().map(|(i, of)| {
+        let on = look == of;
+        div()
+            .id(("switch-look", i))
+            .role(Role::Button)
+            .aria_label(of.label())
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .w(px(104.))
+                    .h(px(62.))
+                    .rounded(px(8.))
+                    .border_2()
+                    .border_color(if on { palette.accent } else { palette.glass_border })
+                    .bg(palette.glass)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(drawn(of)),
+            )
+            .child(div().text_size(px(12.)).when(!on, |d| d.text_color(palette.secondary)).child(of.label()))
+            .on_click(move |_, _, cx| Settings::update(cx, |s| s.switch_window_look = of))
+    });
+    let sizes = div().mt_2().flex().items_center().gap_1().child(div().mr_1().text_size(px(12.)).text_color(palette.secondary).child("Size")).children(SwitchSize::ALL.into_iter().enumerate().map(|(i, size)| {
+        div()
+            .id(("switch-size", i))
+            .px_2()
+            .py(px(3.))
+            .rounded_md()
+            .text_size(px(12.))
+            .when(settings.switch_window_size == size, |d| d.bg(palette.glass_selected))
+            .child(size.label())
+            .on_click(move |_, _, cx| Settings::update(cx, |s| s.switch_window_size = size))
+    }));
+    let about = match look {
+        SwitchLook::List => "Their titles in a list, with a picture of the one picked beside it.",
+        SwitchLook::Previews => "A picture of every window, in rows, as Windows' Alt+Tab shows them. The arrow keys go between rows. If there are many, they're smaller, so they all fit.",
+        SwitchLook::Icons => "Each window's app icon in a row, as macOS's ⌘Tab shows apps, with the title of the one picked under them.",
+    };
+    // (Without it, their apps' icons stand in for the pictures.)
+    let allow = look != SwitchLook::Icons && !crate::macos::capture_allowed();
+    div()
+        .child(div().flex().gap_3().children(looks))
+        .when(look != SwitchLook::List, |d| d.child(sizes))
+        .child(div().mt_1().text_size(px(11.)).text_color(palette.secondary).child(about))
+        .when(allow, |d| {
+            d.child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().text_size(px(11.)).child(format!("Pictures of windows need Screen Recording. Till {} has it, you see their apps' icons.", crate::APP_NAME)))
+                    .child(glass(24., &palette).id("allow-pictures").px_3().text_size(px(12.)).child("Allow…").on_click(|_, _, cx| {
+                        crate::macos::capture_request();
+                        cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                    })),
+            )
+        })
+}
+
 /// A white symbol on a tile (System Settings' look).
 fn tile(name: &'static str, color: u32, window: &Window) -> Div {
     div().size(px(22.)).flex_shrink_0().rounded(px(6.)).bg(rgb(color)).flex().items_center().justify_center().child(symbol(name, 12., SEMIBOLD, white(), window))
@@ -1150,6 +1232,8 @@ impl SettingsWindow {
                     .child(div().pl(px(24.)).text_size(px(11.)).text_color(palette.secondary).child(
                         "Every window instead of every app, the last used first, and straight to those on other desktops, without the slide. ⇧⌘Tab goes back. macOS's own ⌘Tab is off while F2 is open; it's back when you turn this off, or quit F2.",
                     ))
+                    .child(heading("Show windows as:"))
+                    .child(switch_look(settings, &palette))
             })
             .child(heading("Shortcuts, from any app:"))
             .child(

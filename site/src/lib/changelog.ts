@@ -34,6 +34,7 @@ export const RELEASES: Release[] = [
     fixed: [
       'Put Back no longer replaces a new file with the same name: it says there’s another in its place.',
       'An undo that stops part way can be redone, and what it put in the Trash can be put back.',
+      'Switch Window no longer lists windows you’ve closed, and says when one is minimized.',
       'When you replaced a folder with another of the same name, search could go on finding the old one’s files.',
       'Of two quick changes in Settings, the first could be the one that was kept.',
     ],

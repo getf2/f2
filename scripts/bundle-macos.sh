@@ -34,9 +34,6 @@ FEED_URL=${FEED_URL:-https://download.getf2.com/appcast.xml}
 BUILD=$((189 + $(git rev-list --count HEAD 2>/dev/null || echo 1)))
 OUT=target/release/bundle
 APP="$OUT/$NAME.app"
-SPARKLE_VERSION=2.10.0
-SPARKLE_SHA256=c2bf58aa8387266ac179357b1415d6f2635f044da8be41042af32425dae6da0c
-SPARKLE="target/sparkle-$SPARKLE_VERSION"
 
 cargo build --release
 BINARY=target/release/new-finder
@@ -55,14 +52,7 @@ if [ -n "${RELEASE:-}" ] || [ -n "${UNIVERSAL:-}" ]; then
     BINARY=target/universal/new-finder
 fi
 
-# Sparkle, once: its release, checked against the hash it was vetted with.
-if [ ! -d "$SPARKLE/Sparkle.framework" ]; then
-    mkdir -p target/sparkle-dl "$SPARKLE"
-    curl -sSL -o "target/sparkle-dl/Sparkle-$SPARKLE_VERSION.tar.xz" \
-        "https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz"
-    echo "$SPARKLE_SHA256  target/sparkle-dl/Sparkle-$SPARKLE_VERSION.tar.xz" | shasum -a 256 -c - >/dev/null
-    tar -xf "target/sparkle-dl/Sparkle-$SPARKLE_VERSION.tar.xz" -C "$SPARKLE"
-fi
+SPARKLE=$(./scripts/sparkle.sh)
 
 rm -rf "$APP" "$OUT/AppIcon.iconset"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks" "$OUT/AppIcon.iconset"

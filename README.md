@@ -117,6 +117,15 @@ target/sparkle-2.10.0/bin/generate_keys     # after one bundle-macos.sh run
 ./scripts/release-macos.sh --publish        # each release, once committed
 ```
 
+A job can build it instead, on a clean Mac: run the workflow Release
+(`.lunchbox/workflows/release.yml`) at
+[Lunchbox](https://lunchboxci.com), or `lunchbox run release.yml
+--branch main`. In about 17 minutes it makes the same DMG and appcast,
+and leaves them on GitHub as a draft release, which no F2 updates to.
+Its keys are secrets in Lunchbox: `scripts/release-keys.sh` makes and
+saves them (again before a certificate is over), and
+`scripts/ci-keychain.sh` puts them in the job's keychain.
+
 A release's version is Cargo.toml's (bump it for each); its build number,
 189 plus the commit count (its history began again at 0.2.0, when it
 went open source). A release runs on Apple silicon and Intel: built for

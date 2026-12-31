@@ -15,6 +15,7 @@
 # Manage API tokens: Object Read & Write, only f2-updates).
 set -eu
 cd "$(dirname "$0")/.."
+REPO=$PWD
 
 VERSION=${1:-}
 VERSION=${VERSION#v}
@@ -107,7 +108,9 @@ put appcast.xml appcast.xml application/xml no-cache
 curl -fsS "$BASE_URL/appcast.xml" | cmp -s - appcast.xml || no "$BASE_URL/appcast.xml isn't the new one yet"
 echo "F2 $VERSION is out: $BASE_URL/F2.dmg"
 
-# Its commit gets the tag, and everybody can see it on GitHub.
+# Its commit gets the tag, and everybody can see it on GitHub. (gh knows
+# which repo it's about by the folder it's in.)
+cd "$REPO"
 gh release edit "v$VERSION" --draft=false --latest \
     --notes "What's new: https://getf2.com/changelog" >/dev/null
 echo "and on GitHub, as v$VERSION"

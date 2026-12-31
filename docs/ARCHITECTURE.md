@@ -168,8 +168,10 @@ Behind Settings › Advanced › "Turn on beta features" till they're done.
 
 - `scripts/bundle-macos.sh` builds `F2.app`; `scripts/release-macos.sh` a
   notarized DMG and Sparkle's appcast (`scripts/dmg-settings.py`,
-  `scripts/render-dmg-background.swift`); `scripts/licenses.py` the
-  acknowledgements; `scripts/render-icon.swift` the icon.
+  `scripts/render-dmg-background.swift`), also in a job
+  (`.lunchbox/workflows/release.yml`, with `scripts/ci-keychain.sh` and
+  `scripts/release-keys.sh`); `scripts/sparkle.sh` gets Sparkle;
+  `scripts/licenses.py` the acknowledgements; `scripts/render-icon.swift` the icon.
 - `assets/`: the icon, fonts, the welcome's pictures, cities and emoji,
   typing's word lists and the terminal's themes.
 - `site/`: [getf2.com](https://getf2.com) (its own README).

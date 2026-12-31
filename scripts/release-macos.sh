@@ -94,8 +94,17 @@ xcrun stapler staple "$DMG"
 spctl --assess --type open --context context:primary-signature --verbose "$DMG"
 spctl --assess --type execute --verbose "$APP"
 
-# Sparkle's appcast: the DMG, signed with the key in your keychain.
-target/sparkle-2.10.0/bin/generate_appcast --download-url-prefix "$BASE_URL/" -o "$DIST/appcast.xml" "$DIST"
+# Sparkle's appcast: the DMG, signed with the key in your keychain. A job has
+# it in SPARKLE_KEY: macOS asks before generate_appcast may read a keychain,
+# and there's nobody to answer.
+appcast() {
+    target/sparkle-2.10.0/bin/generate_appcast "$@" --download-url-prefix "$BASE_URL/" -o "$DIST/appcast.xml" "$DIST"
+}
+if [ -n "${SPARKLE_KEY:-}" ]; then
+    printf %s "$SPARKLE_KEY" | appcast --ed-key-file -
+else
+    appcast
+fi
 grep -q "sparkle:edSignature" "$DIST/appcast.xml" || { echo "the appcast isn't signed: see step 2 above"; exit 1; }
 echo "built $DMG and $DIST/appcast.xml: F2 $VERSION ($BUILD)"
 

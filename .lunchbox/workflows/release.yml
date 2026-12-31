@@ -1,0 +1,71 @@
+# F2 released by a job (lunchboxci.com) on a Mac of ours: built for Apple
+# silicon and Intel, signed, notarized by Apple, and put on GitHub as a
+# draft, with Sparkle's appcast. A draft is only for who can push here, and
+# no F2 updates to it: that looks at download.getf2.com, which
+# scripts/release-macos.sh --publish fills.
+name: Release
+
+on: workflow_dispatch
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    name: Release
+    runs-on: lunchbox-fleet-home-macos-14gb
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # (The build number counts the commits.)
+          fetch-depth: 0
+
+      # (Now, and not after a quarter of an hour.)
+      - name: Is it a new version
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          APPCAST=$(curl -fsS https://download.getf2.com/appcast.xml)
+          case "$APPCAST" in
+            *"F2-$VERSION.dmg"*) echo "F2 $VERSION is already out: bump the version in Cargo.toml"; exit 1 ;;
+          esac
+
+      - name: Rust
+        run: |
+          command -v rustup >/dev/null || curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          PATH="$HOME/.cargo/bin:$PATH" rustup target add x86_64-apple-darwin
+
+      # (dmgbuild needs a newer one than macOS has.)
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      # (Before the build, so that a wrong key says so right away.)
+      - name: Keys
+        run: ./scripts/ci-keychain.sh
+        env:
+          CERTIFICATE: ${{ secrets.CERTIFICATE }}
+          SPARKLE_KEY: ${{ secrets.SPARKLE_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+
+      - name: Build, sign and notarize
+        run: ./scripts/release-macos.sh
+        timeout-minutes: 45
+        env:
+          SPARKLE_KEY: ${{ secrets.SPARKLE_KEY }}
+
+      - name: Put it on GitHub, as a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # (This version's last draft goes, when there is one.)
+          if [ "$(gh release view "v$VERSION" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
+            gh release delete "v$VERSION" --yes
+          fi
+          cd target/release/dist
+          gh release create "v$VERSION" "F2-$VERSION.dmg" appcast.xml \
+            --draft --target "$GITHUB_SHA" --title "F2 $VERSION" --notes "Made by a job from $GITHUB_SHA. Nobody has it yet."

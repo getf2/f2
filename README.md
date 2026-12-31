@@ -117,14 +117,23 @@ target/sparkle-2.10.0/bin/generate_keys     # after one bundle-macos.sh run
 ./scripts/release-macos.sh --publish        # each release, once committed
 ```
 
-A job can build it instead, on a clean Mac: run the workflow Release
-(`.lunchbox/workflows/release.yml`) at
-[Lunchbox](https://lunchboxci.com), or `lunchbox run release.yml
---branch main`. In about 17 minutes it makes the same DMG and appcast,
-and leaves them on GitHub as a draft release, which no F2 updates to.
-Its keys are secrets in Lunchbox: `scripts/release-keys.sh` makes and
-saves them (again before a certificate is over), and
-`scripts/ci-keychain.sh` puts them in the job's keychain.
+Two jobs do it instead at [Lunchbox](https://lunchboxci.com), without
+your Mac's keys. Release (`.lunchbox/workflows/release.yml`) builds the
+same DMG and appcast on a clean Mac in about 17 minutes, and leaves them
+on GitHub as a draft release, which no F2 updates to. Open that one, and
+when it's good, Publish (`.lunchbox/workflows/publish.yml`, with its
+version) checks it and puts those very files on
+https://download.getf2.com, and the draft becomes a release:
+
+```
+lunchbox run release.yml --branch main
+lunchbox run publish.yml --branch main -i version=0.2.5 -i check=true   # only looks
+lunchbox run publish.yml --branch main -i version=0.2.5                 # to everybody
+```
+
+Their keys are secrets in Lunchbox. `scripts/release-keys.sh` makes and
+saves those of Release (again before a certificate is over). Publish has
+`R2_KEY` and `R2_SECRET`, a key of Cloudflare's for only that bucket.
 
 A release's version is Cargo.toml's (bump it for each); its build number,
 189 plus the commit count (its history began again at 0.2.0, when it

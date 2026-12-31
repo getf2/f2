@@ -1,0 +1,41 @@
+# The second half of a release: puts a draft that the workflow Release made
+# on download.getf2.com, the very same files. Every F2 looks there once a
+# day, so people get it from then on, and there's no way back but a newer
+# version. Open the draft's F2 yourself first.
+# (An agent starts this without `check` only when its person said yes to
+# this very version.)
+name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Which draft, like 0.2.5"
+        required: true
+      check:
+        description: "Only check it, and put nothing online"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# (Not while a draft is being made.)
+concurrency: release
+
+jobs:
+  publish:
+    name: Publish
+    runs-on: lunchbox-4gb
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Publish
+        run: ./scripts/publish-draft.sh "$VERSION" ${CHECK:+--check}
+        env:
+          VERSION: ${{ inputs.version }}
+          CHECK: ${{ inputs.check && 'yes' || '' }}
+          GH_TOKEN: ${{ github.token }}
+          R2_KEY: ${{ secrets.R2_KEY }}
+          R2_SECRET: ${{ secrets.R2_SECRET }}
